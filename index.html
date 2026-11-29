@@ -96,6 +96,8 @@
   .btn-primary { background: var(--accent); color: #fff; box-shadow: 0 8px 18px rgba(15,118,110,.28); }
   .btn-primary:hover { background: var(--accent-ink); }
   .btn-primary:disabled { background: #D0D5DD; box-shadow: none; cursor: not-allowed; }
+  .mini-spin { display:inline-block; width:11px; height:11px; margin-right:7px; vertical-align:-1px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation: miniSpin .8s linear infinite; }
+  @keyframes miniSpin { to { transform: rotate(360deg); } }
   .btn-ghost { background: rgba(255,255,255,.55); color: var(--ink-soft); border: 1px solid var(--line); font-size: 12.5px; padding: 7px 12px; box-shadow: none; }
   .btn-ghost:hover { border-color: var(--accent); color: var(--accent); }
 
@@ -1280,6 +1282,62 @@ function resolvePreOrderListItem(row, item, warningsSet) {
   return { produkNama: produk.nama, warna: item.warnaRaw, ukuranLabel: vm.ukuran || ukuranNorm, sku, qty: item.qty, tanggalPesan: tglOrderBarisIni, sumber: 'singkatan sheet PO' };
 }
 
+// (2026-11-29) BATAS KIRIM PO -- Setiawan: "PO estimasinya 14 hari paling mentok, jadi di tanggal paling mentok yang mana agar
+// ketahuan resi mana yang perlu dikirim" + contoh rekap WA-nya: "Tanggal 17 - (Terakhir Tanggal 30 November) 7 Resi",
+// "Tanggal 18 - (Terakhir 1 Desember) - 1 Resi" (angka awal = TANGGAL PESAN). Dari contoh itu: 17 Nov -> 30 Nov, 18 Nov -> 1 Des,
+// 19 Nov -> 2 Des = tanggal pesan + 13 hari, yaitu estimasi 14 hari dengan HARI PESAN dihitung hari ke-1 (hari ke-14 = batas terakhir).
+// "Resi" = 1 NO. PESANAN (1 order walau berisi beberapa item/warna). Dihitung HANYA utk yg masih perlu diproduksi/dikirim
+// (WAREHOUSE kosong & STATUS "Diproses", baris merah/BATAL tidak ikut) -- definisi yg sama dgn total PO. Hanya MEMBACA data
+// (tidak menyentuh kontrak/payout/stok).
+const HARI_MAKS_PO_KIRIM = 14;
+function tglKeUtcMs(tk) { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(tk == null ? '' : tk)); return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : null; }
+function batasKirimPO(tanggalPesan) {
+  const ms = tglKeUtcMs(tanggalPesan);
+  return ms == null ? null : new Date(ms + (HARI_MAKS_PO_KIRIM - 1) * 86400000).toISOString().slice(0, 10);
+}
+function sisaHariBatasKirim(batas, sekarang) {
+  const b = tglKeUtcMs(batas);
+  if (b == null) return null;
+  const n = (sekarang && typeof sekarang.getTime === 'function') ? sekarang : new Date();
+  return Math.round((b - Date.UTC(n.getFullYear(), n.getMonth(), n.getDate())) / 86400000);
+}
+function labelSisaBatasKirim(sisa) { return sisa == null ? '-' : (sisa < 0 ? `terlambat ${-sisa} hari` : (sisa === 0 ? 'HARI INI' : `H-${sisa}`)); }
+function statusSisaBatasKirim(sisa) { return sisa == null ? 'aman' : (sisa < 0 ? 'terlambat' : (sisa === 0 ? 'hariini' : (sisa <= 2 ? 'mendesak' : 'aman'))); }
+function fmtTglBatasKirim(tk) { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(tk || '')); return m ? `${Number(m[3])} ${namaBulanID(Number(m[2]))}` : '-'; }
+function fmtTglBatasKirimSingkat(tk) { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(tk || '')); return m ? `${Number(m[3])} ${namaBulanID(Number(m[2])).slice(0, 3)}` : '-'; }
+function rekapBatasKirimPO(detail, sekarang) {
+  const grup = {};
+  (detail || []).forEach(d => {
+    if (!d.belumSelesai) return;
+    const tk = d.tanggalPesan && tglKeUtcMs(String(d.tanggalPesan).slice(0, 10)) != null ? String(d.tanggalPesan).slice(0, 10) : '';
+    if (!grup[tk]) grup[tk] = { tanggalPesan: tk, resiSet: new Set(), pcs: 0 };
+    grup[tk].resiSet.add(String(d.noPesanan || '').trim() || ('baris-' + d.no));
+    grup[tk].pcs += Number(d.qty) || 0;
+  });
+  return Object.keys(grup).sort((a, b) => (a || '9999') < (b || '9999') ? -1 : ((a || '9999') > (b || '9999') ? 1 : 0)).map(tk => {
+    const g = grup[tk];
+    const batas = tk ? batasKirimPO(tk) : null;
+    const sisaHari = batas ? sisaHariBatasKirim(batas, sekarang) : null;
+    return { tanggalPesan: tk, batas, sisaHari, status: statusSisaBatasKirim(sisaHari), resi: g.resiSet.size, pcs: g.pcs, daftarResi: Array.from(g.resiSet).sort() };
+  });
+}
+// Teks siap tempel ke WA, format sama dgn yg Setiawan tulis manual. Nama bulan tanggal pesan hanya ditulis kalau tanggal pesannya lintas bulan.
+function teksWaBatasKirimPO(rekap) {
+  const ada = (rekap || []).filter(r => r.tanggalPesan);
+  const lintasBulan = new Set(ada.map(r => r.tanggalPesan.slice(0, 7))).size > 1;
+  return (rekap || []).map(r => {
+    if (!r.tanggalPesan) return `Tanggal pesan tidak terbaca - ${r.resi} Resi`;
+    const [, m, d] = r.tanggalPesan.split('-');
+    const [, bm, bd] = r.batas.split('-');
+    return `Tanggal ${Number(d)}${lintasBulan ? ' ' + namaBulanID(Number(m)) : ''} - (Terakhir Tanggal ${Number(bd)} ${namaBulanID(Number(bm))}) - ${r.resi} Resi`;
+  }).join('\n');
+}
+const WARNA_STATUS_BATAS_KIRIM = { terlambat: '#dc2626', hariini: '#dc2626', mendesak: '#d97706', aman: '#475569' };
+function htmlChipSisaBatasKirim(sisa) {
+  const st = statusSisaBatasKirim(sisa);
+  return `<span style="display:inline-block; padding:1px 8px; border-radius:10px; font-size:10.5px; font-weight:700; color:#fff; background:${WARNA_STATUS_BATAS_KIRIM[st]};">${labelSisaBatasKirim(sisa)}</span>`;
+}
+
 // Rekap inti: dari STATE.preOrderListRaw -> detail per item + rekap qty "masih perlu diproduksi" per
 // produk+warna+ukuran. Aturan "masih perlu" (2026-11-22, pilihan Setiawan -- gabungan kedua kolom, lebih
 // ketat): WAREHOUSE kosong (belum dikemas dari stok) DAN STATUS persis "Diproses" (belum dikirim/selesai).
@@ -1344,7 +1402,7 @@ function hitungRekapPreOrderList(rawRows, warnaBarisMap) {
   });
   const ringkasanGrup = Object.values(ringkasanGrupMap).sort((a, b) => b.total - a.total);
   const totalItemsResolved = detail.length;
-  return { detail, rekap, ringkasanGrup, warnings: Array.from(warningsSet), totalBaris: (rawRows || []).length, totalBelumSelesai, totalItemsAll, totalItemsResolved, totalDibatalkan };
+  return { detail, rekap, ringkasanGrup, batasKirim: rekapBatasKirimPO(detail), warnings: Array.from(warningsSet), totalBaris: (rawRows || []).length, totalBelumSelesai, totalItemsAll, totalItemsResolved, totalDibatalkan };
 }
 
 // Sinkronkan hasil rekap ke STATE.produksiPO -- entri lama hasil import ini (ditandai sumberImport=
@@ -2773,9 +2831,11 @@ async function onPickerResultProduksi(data, msg) {
 // Google sungguhan) -- mohon dicoba langsung di deployment asli, terutama kalau ini pemakaian PERTAMA setelah
 // update (scope baru mungkin perlu logout+login ulang dulu spy consent-nya diminta Google).
 async function fetchDanProsesStokDariSheet() {
-  const msg = document.getElementById('produksiSheetMsg');
-  if (!STATE.produksiSheetFileId) { if (msg) showMsg(msg, 'err', 'Belum ada Google Sheet yg terhubung.'); return; }
+  if (!STATE.produksiSheetFileId) { const m0 = document.getElementById('produksiSheetMsg'); if (m0) showMsg(m0, 'err', 'Belum ada Google Sheet yg terhubung.'); return; }
+  const prog = mulaiProgresSheet('btnAmbilUlangSheetProduksi', 'produksiSheetMsg', 3);
+  const sebelumnya = (STATE.produksiStockRaw || []).length;
   try {
+    await prog.langkah(1, 'mengunduh isi sheet "DATA" dari Google Sheets...');
     const res = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${STATE.produksiSheetFileId}/values/DATA?valueRenderOption=UNFORMATTED_VALUE`,
       { headers: { Authorization: 'Bearer ' + accessToken } }
@@ -2784,15 +2844,19 @@ async function fetchDanProsesStokDariSheet() {
       const body = await res.text();
       throw new Error(`HTTP ${res.status} -- ${body.slice(0,300)}`);
     }
+    await prog.langkah(2, 'membaca & memproses data stok per grup produk...');
     const data = await res.json();
     const groups = parseStokGroupsFromRows2D(data.values || []);
     STATE.produksiStockRaw = groups;
     STATE.produksiStockFetchedAt = new Date().toISOString();
+    await prog.langkah(3, 'menyimpan ke Google Drive...');
     await saveState();
-    if (msg) showMsg(msg, 'ok', `Berhasil ambil ${groups.length} grup produk dari sheet "DATA" (blok stok gudang total).`);
+    const teksOk = `\u2713 Selesai dalam ${prog.detik()} detik: ${groups.length} grup produk dari sheet "DATA" (sebelumnya ${sebelumnya}). Data diambil ${fmtTanggalJam(STATE.produksiStockFetchedAt)}.`;
     renderProduksi(document.getElementById('app'));
+    prog.pesan('ok', teksOk); // panel baru saja dirender ulang -> pesan harus ditampilkan SESUDAH render, kalau tidak langsung hilang
   } catch (e) {
-    if (msg) showMsg(msg, 'err', `Gagal mengambil data sheet: ${e.message}. Kalau ini pertama kali dipakai setelah update, coba logout lalu login lagi dulu (izin akses Sheets baru perlu di-approve ulang).`);
+    prog.selesai();
+    prog.pesan('err', `Gagal mengambil data sheet: ${e.message}. Kalau ini pertama kali dipakai setelah update, coba logout lalu login lagi dulu (izin akses Sheets baru perlu di-approve ulang).`);
   }
 }
 
@@ -2874,9 +2938,10 @@ async function fetchDanProsesWarnaBarisPreOrderList() {
 }
 
 async function fetchDanProsesPreOrderListDariSheet() {
-  const msg = document.getElementById('preOrderListMsg');
-  if (!STATE.preOrderListSheetFileId) { if (msg) showMsg(msg, 'err', 'Belum ada Google Sheet yg terhubung.'); return; }
+  if (!STATE.preOrderListSheetFileId) { const m0 = document.getElementById('preOrderListMsg'); if (m0) showMsg(m0, 'err', 'Belum ada Google Sheet yg terhubung.'); return; }
+  const prog = mulaiProgresSheet('btnAmbilUlangSheetPreOrder', 'preOrderListMsg', 5);
   try {
+    await prog.langkah(1, 'mengunduh isi sheet "ROVEE" dari Google Sheets...');
     const res = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${STATE.preOrderListSheetFileId}/values/ROVEE?valueRenderOption=UNFORMATTED_VALUE`,
       { headers: { Authorization: 'Bearer ' + accessToken } }
@@ -2885,21 +2950,25 @@ async function fetchDanProsesPreOrderListDariSheet() {
       const body = await res.text();
       throw new Error(`HTTP ${res.status} -- ${body.slice(0,300)}`);
     }
+    await prog.langkah(2, 'membaca baris order & memecah per warna/ukuran...');
     const data = await res.json();
     const teks = serializeRows2DKeTeksTab(data.values || []);
     const { rows, warnings } = parsePreOrderListRovee(teks);
     if (!rows.length) {
-      if (msg) showMsg(msg, 'err', warnings.length ? warnings.join(' ') : 'Tidak ada baris order yg terbaca dari sheet "ROVEE".');
+      prog.selesai();
+      prog.pesan('err', warnings.length ? warnings.join(' ') : 'Tidak ada baris order yg terbaca dari sheet "ROVEE".');
       return;
     }
     STATE.preOrderListRaw = rows;
     STATE.preOrderListFetchedAt = new Date().toISOString();
+    await prog.langkah(3, 'membaca warna baris di sheet (deteksi order BATAL)...');
     let catatanWarna = '';
     try {
       STATE.preOrderListWarnaBaris = await fetchDanProsesWarnaBarisPreOrderList();
     } catch (eWarna) {
       catatanWarna = ` (catatan: deteksi baris "batal" via warna sel gagal -- ${eWarna.message})`;
     }
+    await prog.langkah(4, 'mencocokkan ke produk/warna/ukuran & menyinkronkan ke Daftar PO...');
     // (2026-11-22 round 20 lanjutan lagi lagi lagi lagi lagi lagi) AUTO-SINKRON ke Daftar PO tiap kali fetch
     // sheet sukses -- Setiawan: "kenapa disini sedikit, padahal di sheet banyak" utk BURGUNDY MAROON S/M.
     // ROOT CAUSE (bukan salah hitung): panel "Prioritas #1 -- Sudah Ada PO" baca dari STATE.produksiPO, yaitu
@@ -2912,14 +2981,17 @@ async function fetchDanProsesPreOrderListDariSheet() {
     // sinkronkanPreOrderListKeProduksiPO). Tombol manual "Sinkronkan" tetap ada (jaga2 kalau user ganti baris
     // WARNA sel scr manual di sheet tanpa fetch ulang / mau paksa sinkron ulang kapan saja), tapi user TIDAK
     // WAJIB klik itu lagi setelah fetch spy Prioritas PO langsung reflek data terbaru.
-    const { rekap: rekapAutoSinkron } = hitungRekapPreOrderList(STATE.preOrderListRaw);
+    const { rekap: rekapAutoSinkron, totalBelumSelesai, warnings: peringatanRekap } = hitungRekapPreOrderList(STATE.preOrderListRaw);
     sinkronkanPreOrderListKeProduksiPO(rekapAutoSinkron);
     STATE.preOrderListSyncedAt = new Date().toISOString();
+    await prog.langkah(5, 'menyimpan ke Google Drive...');
     await saveState();
-    if (msg) showMsg(msg, 'ok', `Berhasil ambil ${rows.length} baris order dari sheet "ROVEE", dan otomatis disinkronkan ke Daftar PO.${catatanWarna}`);
+    const teksOk = `\u2713 Selesai dalam ${prog.detik()} detik: ${rows.length} baris order dari sheet "ROVEE", ${totalBelumSelesai} pcs masih perlu diproduksi, ${peringatanRekap.length} peringatan. Otomatis disinkronkan ke Daftar PO. Data diambil ${fmtTanggalJam(STATE.preOrderListFetchedAt)}.${catatanWarna}`;
     renderProduksi(document.getElementById('app'));
+    prog.pesan('ok', teksOk); // setelah render ulang, kalau tidak pesan langsung hilang
   } catch (e) {
-    if (msg) showMsg(msg, 'err', `Gagal mengambil data sheet: ${e.message}. Kalau ini pertama kali dipakai setelah update, coba logout lalu login lagi dulu (izin akses Sheets baru perlu di-approve ulang).`);
+    prog.selesai();
+    prog.pesan('err', `Gagal mengambil data sheet: ${e.message}. Kalau ini pertama kali dipakai setelah update, coba logout lalu login lagi dulu (izin akses Sheets baru perlu di-approve ulang).`);
   }
 }
 
@@ -7787,6 +7859,49 @@ function fmtTanggalPanjang(isoString) {
   if (!y || !m || !d) return '-';
   return `${Number(d)} ${namaBulanID(Number(m))} ${y}`;
 }
+// (2026-11-29) Tanggal + JAM lokal browser, mis. "29 November 2026, 15.02" -- dipakai di status "Terakhir diambil" utk
+// koneksi Google Sheet (Setiawan: "seharusnya ada tanggal dan jam nya juga"). fmtUsiaData = umur data ("5 menit lalu").
+function fmtTanggalJam(isoString) {
+  if (!isoString) return '-';
+  const d = new Date(isoString);
+  if (isNaN(d.getTime())) return '-';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getDate()} ${namaBulanID(d.getMonth() + 1)} ${d.getFullYear()}, ${pad(d.getHours())}.${pad(d.getMinutes())}`;
+}
+function fmtUsiaData(isoString, sekarang) {
+  if (!isoString) return '';
+  const t = new Date(isoString).getTime();
+  if (isNaN(t)) return '';
+  const now = (sekarang && typeof sekarang.getTime === 'function') ? sekarang.getTime() : Date.now();
+  const menit = Math.floor((now - t) / 60000);
+  if (menit < 1) return 'baru saja';
+  if (menit < 60) return `${menit} menit lalu`;
+  const jam = Math.floor(menit / 60);
+  if (jam < 24) return `${jam} jam lalu`;
+  return `${Math.floor(jam / 24)} hari lalu`;
+}
+function labelTerakhirDiambil(isoString) {
+  return isoString ? `${fmtTanggalJam(isoString)} (${fmtUsiaData(isoString)})` : 'belum pernah';
+}
+// Indikator proses utk tombol "Ambil Ulang Data" (Setiawan: "seolah-olah tidak ada respon"): tombol dinonaktifkan +
+// berlabel "Mengambil data...", kotak status menampilkan spinner + "Langkah n/total: ..." di tiap tahap. Elemen
+// status DICARI ULANG tiap tahap lewat id (panel bisa dirender ulang / user pindah sub-tab di tengah proses).
+function mulaiProgresSheet(btnId, msgId, total) {
+  const btn = document.getElementById(btnId);
+  const labelAsli = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Mengambil data...'; }
+  const t0 = Date.now();
+  return {
+    langkah: async (n, teks) => {
+      const el = document.getElementById(msgId);
+      if (el) { el.className = 'status-box show info'; el.innerHTML = '<span class="mini-spin"></span>'; el.appendChild(document.createTextNode(`Langkah ${n}/${total}: ${teks}`)); }
+      await new Promise(r => setTimeout(r, 0)); // beri browser kesempatan menggambar pesan sebelum kerja berat berikutnya
+    },
+    detik: () => ((Date.now() - t0) / 1000).toFixed(1),
+    selesai: () => { const b = document.getElementById(btnId); if (b) { b.disabled = false; b.textContent = labelAsli; } },
+    pesan: (type, teks) => { const el = document.getElementById(msgId); if (el) showMsg(el, type, teks); }
+  };
+}
 // Dipakai di tabel Biaya Operasional (& rincian opex di PNL): kalau tanggalDari & tanggalSampai sama (hari
 // yg sama -- kasus paling umum sejak form Tambah Biaya Operasional defaultnya 1 tanggal saja), tampil 1
 // tanggal saja, tidak perlu "23/10/26 - 23/10/26" yg berulang & bikin tabel ramai tanpa guna.
@@ -12043,7 +12158,7 @@ function hitungKartuProduksi() {
   allRows.forEach(h => {
     if (h.statusProduksi === 'stop') return;
     if (h.poQty > 0) {
-      (rincianPerProduk[h.produkNama] = rincianPerProduk[h.produkNama] || []).push({ warna: warnaTampilKartu(h.warna, h.produkNama), ukuran: h.ukuran, po: h.poQty, wip: h.wip || 0, stok: h.poDariStok || 0, sisa: h.poSisa });
+      (rincianPerProduk[h.produkNama] = rincianPerProduk[h.produkNama] || []).push({ warna: warnaTampilKartu(h.warna, h.produkNama), ukuran: h.ukuran, po: h.poQty, wip: h.wip || 0, stok: h.poDariStok || 0, sisa: h.poSisa, poRincian: h.poRincian || [] });
     }
     const kunci = kunciKartuProduksi(h.produkNama, h.warna, h.ukuran);
     // (2026-11-23) PO sudah dikurangi yg sedang dijahit (poSisa); kalau PO ada tapi SEMUANYA sudah dijahit -> 0 (tidak perlu order lagi), BUKAN jatuh balik ke rekomendasi restock.
@@ -12071,7 +12186,11 @@ function hitungKartuProduksi() {
       return ia !== ib ? ia - ib : (a.ukuran < b.ukuran ? -1 : (a.ukuran > b.ukuran ? 1 : 0));
     });
     const total = baris.reduce((s, b) => s + (Number(b.final) || 0), 0);
-    return { produkNama, baris, total, rincian };
+    // (2026-11-29) batas kirim PO per tanggal pesan utk rekap konveksi (qty PO belum selesai, belum dikurangi yg dijahit/stok).
+    const perTgl = {};
+    rincian.forEach(r => (r.poRincian || []).forEach(b => { const tk = b.tanggal && tglKeUtcMs(b.tanggal) != null ? String(b.tanggal).slice(0, 10) : ''; if (!tk || !(Number(b.qty) > 0)) return; perTgl[tk] = (perTgl[tk] || 0) + Number(b.qty); }));
+    const batasKirim = Object.keys(perTgl).sort().map(tk => { const batas = batasKirimPO(tk); return { tanggalPesan: tk, batas, qty: perTgl[tk], sisaHari: sisaHariBatasKirim(batas) }; });
+    return { produkNama, baris, total, rincian, batasKirim };
   });
 }
 
@@ -12354,7 +12473,7 @@ function htmlProduksiStok(groups, stockRows, warnings) {
       </div>
       <div style="margin-top:6px; font-size:12px; color:var(--ink-soft);">
         ${STATE.produksiSheetFileId
-          ? `Terhubung. Terakhir diambil: ${STATE.produksiStockFetchedAt ? fmtTanggalPanjang(STATE.produksiStockFetchedAt) : 'belum pernah'} -- ${groups.length} grup produk.`
+          ? `Terhubung. Terakhir diambil: <b>${labelTerakhirDiambil(STATE.produksiStockFetchedAt)}</b> -- ${groups.length} grup produk.`
           : 'Belum terhubung ke Google Sheet manapun.'}
       </div>
       <div class="status-box" id="produksiSheetMsg"></div>
@@ -12619,6 +12738,35 @@ function tandaiWipSelesai(ids, sekarang) {
   STATE.produksiWip = STATE.produksiWip.filter(w => !set.has(w.id));
   return { ok: true, jumlah: pindah.length, qty: pindah.reduce((t, w) => t + (Number(w.qty) || 0), 0) };
 }
+// (2026-11-29) Setiawan: "yang selesai itu tidak selalu langsung full yang dikirim, misal qty 6 sedang dijahit tapi baru
+// selesai 3 ... aku perlu fitur agar bisa anggap selesai 3 dulu" + "atau bahkan yang selesai lebih dari perencanaan".
+// Isi jumlah yg SUDAH JADI (n) utk 1 entri WIP berqty `total`:
+//  - n < total  : SEBAGIAN -- qty WIP berkurang n (sisa tetap WIP, tanggal masuk jahit semula), n dicatat di Riwayat
+//                 (sebagian:true, asalWipId).
+//  - n == total : selesai penuh (sama dgn "Selesai" biasa).
+//  - n > total  : LEBIH dari rencana -- entri WIP ditutup, Riwayat mencatat jumlah SEBENARNYA (n) + rencanaQty & lebih
+//                 (spy statistik kapasitas memakai angka nyata; stok sheet yg diambil ulang pun memuat n).
+// Bukan bilangan bulat >= 1 (atau tak masuk akal > BATAS_QTY_SELESAI_WIP) -> ditolak, tanpa perubahan.
+const BATAS_QTY_SELESAI_WIP = 99999;
+function selesaiSebagianWip(id, qtySelesai, sekarang) {
+  const w = (STATE.produksiWip || []).find(x => x.id === id);
+  if (!w) return { ok: false, error: 'Entri WIP tidak ditemukan.' };
+  const n = Number(qtySelesai);
+  const total = Number(w.qty) || 0;
+  if (qtySelesai === '' || qtySelesai == null || !Number.isInteger(n) || n < 1) return { ok: false, error: 'Isi qty yang sudah jadi (bilangan bulat, minimal 1).' };
+  if (n > BATAS_QTY_SELESAI_WIP) return { ok: false, error: `Qty terlalu besar (maksimal ${BATAS_QTY_SELESAI_WIP}).` };
+  const now = ((sekarang && typeof sekarang.getTime === 'function') ? sekarang : new Date()).toISOString();
+  if (n === total) { tandaiWipSelesai([id], sekarang); return { ok: true, penuh: true, selesai: n, sisa: 0, lebih: 0 }; }
+  if (n > total) {
+    STATE.produksiWipRiwayat = (STATE.produksiWipRiwayat || []).concat([Object.assign({}, w, { qty: n, rencanaQty: total, lebih: n - total, selesaiAt: now })]).slice(-300);
+    STATE.produksiWip = STATE.produksiWip.filter(x => x.id !== id);
+    return { ok: true, penuh: true, selesai: n, sisa: 0, lebih: n - total };
+  }
+  STATE.produksiWipRiwayat = (STATE.produksiWipRiwayat || []).concat([Object.assign({}, w, { id: uid('wipr'), qty: n, selesaiAt: now, sebagian: true, asalWipId: w.id })]).slice(-300);
+  w.qty = total - n;
+  w.updatedAt = now;
+  return { ok: true, penuh: false, selesai: n, sisa: w.qty, lebih: 0 };
+}
 function hapusWipBanyak(ids) {
   const set = new Set(ids || []);
   const sebelum = (STATE.produksiWip || []).length;
@@ -12628,8 +12776,16 @@ function hapusWipBanyak(ids) {
 function kembalikanWipDariRiwayat(id) {
   const r = (STATE.produksiWipRiwayat || []).find(x => x.id === id);
   if (!r) return { ok: false };
-  const { selesaiAt, ...entri } = r;
-  STATE.produksiWip = (STATE.produksiWip || []).concat([entri]);
+  const { selesaiAt, sebagian, asalWipId, rencanaQty, lebih, ...entri } = r;
+  if (rencanaQty != null) entri.qty = rencanaQty; // catatan "lebih dari rencana": kembalikan ke qty RENCANA semula
+  if (sebagian) {
+    // catatan hasil selesai-sebagian: gabungkan kembali ke WIP asalnya kalau masih ada; kalau sudah tidak ada, buat entri WIP baru
+    const asal = (STATE.produksiWip || []).find(x => x.id === asalWipId);
+    if (asal) { asal.qty = (Number(asal.qty) || 0) + (Number(r.qty) || 0); asal.updatedAt = new Date().toISOString(); }
+    else STATE.produksiWip = (STATE.produksiWip || []).concat([Object.assign({}, entri, { id: uid('wip'), updatedAt: new Date().toISOString() })]);
+  } else {
+    STATE.produksiWip = (STATE.produksiWip || []).concat([entri]);
+  }
   STATE.produksiWipRiwayat = STATE.produksiWipRiwayat.filter(x => x.id !== id);
   return { ok: true };
 }
@@ -12673,8 +12829,9 @@ function htmlProduksiWip() {
     </div>
     <div class="panel">
       <h2>Daftar WIP</h2>
-      ${!rows.length ? '<div class="empty-note">Belum ada data WIP.</div>' : `
+      ${!rows.length ? '<div class="empty-note">Belum ada data WIP.</div><div class="status-box" id="wipAksiMsg"></div>' : `
       <div class="desc">Kalau barangnya sudah jadi &amp; masuk stok, <b>jangan dibiarkan</b> di sini (qty yg sama akan terhitung dua kali: stok + WIP). Centang yg sudah jadi lalu klik <b>Tandai Selesai</b> -- bisa banyak sekaligus, dan masih bisa dikembalikan dari Riwayat di bawah. ${jumlahWipCuriga() ? `<b style="color:#b45309;">&#9888; ${jumlahWipCuriga()} entri ditandai kuning (sudah &ge; ${BATAS_HARI_WIP_CURIGA} hari, atau stok sudah diperbarui sejak dicatat) -- kemungkinan sudah jadi.</b>` : ''}</div>
+      <div class="status-box" id="wipAksiMsg"></div>
       <div class="wip-aksi-massal" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:8px 0;">
         <button type="button" class="btn btn-primary" id="btnWipSelesaiTerpilih" style="padding:4px 12px; font-size:12px;" disabled>&#10003; Tandai Selesai (<span id="wipJmlTerpilih">0</span>)</button>
         <button type="button" class="btn btn-ghost" id="btnWipHapusTerpilih" style="padding:4px 12px; font-size:12px;" disabled>Hapus Terpilih</button>
@@ -12691,11 +12848,19 @@ function htmlProduksiWip() {
             <td style="font-size:12px; white-space:nowrap;">${tgl[2]}/${tgl[1]}/${tgl[0].slice(2)} <span style="color:${u.curiga ? '#b45309' : 'var(--ink-soft)'};">(${u.hari} hr${u.curiga ? ' &#9888; sudah jadi?' : ''})</span></td>
             <td style="font-size:11px; color:var(--ink-soft);">${w.catatan || '-'}</td>
             <td style="white-space:nowrap;">
-              <button class="btn btn-ghost" data-selesai-wip="${w.id}" style="padding:3px 8px; font-size:11px;">Selesai</button>
+              <button class="btn btn-ghost" data-selesai-wip="${w.id}" style="padding:3px 8px; font-size:11px;" title="Seluruh qty sudah jadi">Selesai</button>
+              <button class="btn btn-ghost" data-sebagian-wip="${w.id}" style="padding:3px 8px; font-size:11px;" title="Jumlah yang jadi bisa kurang atau lebih dari rencana">Jumlah Jadi</button>
               <button class="btn btn-ghost" data-edit-wip="${w.id}" style="padding:3px 8px; font-size:11px;">Edit</button>
               <button class="icon-del" data-del-wip="${w.id}">✕</button>
             </td>
-          </tr>`; }).join('')}
+          </tr><tr class="wip-sebagian-row" data-sebagian-form="${w.id}" style="display:none; background:rgba(15,118,110,.07);"><td></td><td colspan="7" style="padding:8px 6px;">
+            <span style="font-size:12px;">Direncanakan <b>${w.qty} pcs</b>, yang <b>sudah jadi</b>:</span>
+            <input type="number" min="1" step="1" value="${Math.max(1, Math.floor(w.qty / 2))}" data-sebagian-qty="${w.id}" style="width:80px; margin:0 6px;">
+            <span style="font-size:12px;">pcs</span>
+            <button type="button" class="btn btn-primary" data-sebagian-simpan="${w.id}" style="padding:4px 12px; font-size:12px; margin-left:8px;">Simpan</button>
+            <button type="button" class="btn btn-ghost" data-sebagian-batal="${w.id}" style="padding:4px 12px; font-size:12px;">Batal</button>
+            <div style="font-size:11px; color:var(--ink-soft); margin-top:4px;">Kurang dari ${w.qty}: sisanya tetap tercatat sedang dijahit. Sama dengan ${w.qty}: selesai penuh. Lebih dari ${w.qty}: entri ini selesai dan jumlah sebenarnya (termasuk kelebihannya) dicatat di Riwayat.</div>
+          </td></tr>`; }).join('')}
         </tbody>
       </table>
       </div>`}
@@ -12705,7 +12870,7 @@ function htmlProduksiWip() {
       <h2>Riwayat WIP Selesai</h2>
       <div class="desc">${(STATE.produksiWipRiwayat || []).length} entri yg sudah ditandai selesai (menampilkan 15 terakhir). Salah pencet? Klik "Kembalikan".</div>
       <table class="data compact"><thead><tr><th>Produk</th><th>Warna</th><th>Ukuran</th><th class="num">Qty</th><th>Selesai</th><th></th></tr></thead><tbody>
-        ${(STATE.produksiWipRiwayat || []).slice(-15).reverse().map(r => { const t = String(r.selesaiAt || '').slice(0, 10).split('-'); return `<tr><td>${r.produkNama}</td><td>${r.warna}</td><td>${r.ukuran}</td><td class="num">${r.qty}</td><td style="font-size:12px;">${t.length === 3 ? t[2] + '/' + t[1] + '/' + t[0].slice(2) : '-'}</td><td><button class="btn btn-ghost" data-kembalikan-wip="${r.id}" style="padding:3px 8px; font-size:11px;">Kembalikan</button></td></tr>`; }).join('')}
+        ${(STATE.produksiWipRiwayat || []).slice(-15).reverse().map(r => { const t = String(r.selesaiAt || '').slice(0, 10).split('-'); return `<tr><td>${r.produkNama}</td><td>${r.warna}</td><td>${r.ukuran}</td><td class="num">${r.qty}${r.sebagian ? ' <span style="font-size:10.5px; color:var(--ink-soft);">(sebagian)</span>' : ''}${r.lebih ? ` <span style="font-size:10.5px; color:var(--ink-soft);">(rencana ${r.rencanaQty}, lebih ${r.lebih})</span>` : ''}</td><td style="font-size:12px;">${t.length === 3 ? t[2] + '/' + t[1] + '/' + t[0].slice(2) : '-'}</td><td><button class="btn btn-ghost" data-kembalikan-wip="${r.id}" style="padding:3px 8px; font-size:11px;">Kembalikan</button></td></tr>`; }).join('')}
       </tbody></table>
     </div>` : ''}
     </div>
@@ -12795,6 +12960,31 @@ function attachListenersProduksiWip(container) {
     renderProduksi(container);
   });
   container.querySelectorAll('[data-selesai-wip]').forEach(btn => btn.addEventListener('click', () => selesaikan([btn.dataset.selesaiWip], null)));
+  // Selesai SEBAGIAN (2026-11-29): tombol "Sebagian" membuka baris isian di bawah entri; Simpan -> selesaiSebagianWip.
+  container.querySelectorAll('[data-sebagian-wip]').forEach(btn => btn.addEventListener('click', () => {
+    const baris = container.querySelector(`[data-sebagian-form="${btn.dataset.sebagianWip}"]`);
+    if (!baris) return;
+    baris.style.display = baris.style.display === 'none' ? '' : 'none';
+    const inp = baris.querySelector('[data-sebagian-qty]'); if (inp && baris.style.display !== 'none') { inp.focus(); inp.select(); }
+  }));
+  container.querySelectorAll('[data-sebagian-batal]').forEach(btn => btn.addEventListener('click', () => {
+    const baris = container.querySelector(`[data-sebagian-form="${btn.dataset.sebagianBatal}"]`); if (baris) baris.style.display = 'none';
+  }));
+  container.querySelectorAll('[data-sebagian-simpan]').forEach(btn => btn.addEventListener('click', async () => {
+    const id = btn.dataset.sebagianSimpan;
+    const inp = container.querySelector(`[data-sebagian-qty="${id}"]`);
+    const w = STATE.produksiWip.find(x => x.id === id);
+    const msg = document.getElementById('wipAksiMsg');
+    const r = selesaiSebagianWip(id, inp ? inp.value : '');
+    if (!r.ok) { if (msg) showMsg(msg, 'err', r.error); return; }
+    const label = w ? `${w.produkNama} ${w.warna} ${w.ukuran}` : 'WIP';
+    const teks = r.lebih ? `${label}: ${r.selesai} pcs ditandai selesai (lebih ${r.lebih} pcs dari rencana), entri WIP ditutup.` : (r.penuh ? `${label}: seluruh ${r.selesai} pcs ditandai selesai.` : `${label}: ${r.selesai} pcs ditandai selesai, sisa ${r.sisa} pcs masih dijahit.`);
+    if (msg) showMsg(msg, 'info', 'Menyimpan ke Google Drive...');
+    let pesan = { type: 'ok', text: teks };
+    try { await saveState(); } catch (e) { pesan = { type: 'err', text: 'Gagal simpan: ' + e.message }; }
+    renderProduksi(container);
+    const m2 = document.getElementById('wipAksiMsg'); if (m2) showMsg(m2, pesan.type, pesan.text);
+  }));
   container.querySelectorAll('[data-kembalikan-wip]').forEach(btn => btn.addEventListener('click', async () => {
     kembalikanWipDariRiwayat(btn.dataset.kembalikanWip);
     await saveState();
@@ -12821,6 +13011,40 @@ function htmlStatusSinkronPreOrderList() {
   return `<div class="status-box show ok" style="margin-top:8px;">&#10003; Sudah tersinkron ke Daftar PO (pada ${new Date(syncedAt).toLocaleString('id-ID')}).</div>`;
 }
 
+// Panel "Batas Kirim PO" (lihat komentar HARI_MAKS_PO_KIRIM): per TANGGAL PESAN -> batas terakhir kirim, sisa hari, jumlah resi,
+// daftar resi (klik utk buka) + teks WA siap salin. Sisa hari dihitung ulang tiap tampil (relatif hari ini).
+function htmlBatasKirimPO(rekap) {
+  if (!rekap || !rekap.length) return '';
+  const data = rekap;
+  const totalResi = data.reduce((t, r) => t + r.resi, 0);
+  const resiTelat = data.filter(r => r.status === 'terlambat' || r.status === 'hariini').reduce((t, r) => t + r.resi, 0);
+  const esc = (x) => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  return `
+    <div id="panelBatasKirimPO" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--line);">
+      <div style="font-weight:700;">Batas Kirim PO (estimasi maks. ${HARI_MAKS_PO_KIRIM} hari)</div>
+      <div class="desc" style="margin-top:2px;">Dihitung dari <b>tanggal pesan</b>: hari pesan = hari ke-1, jadi batas terakhir kirim = tanggal pesan + ${HARI_MAKS_PO_KIRIM - 1} hari. Hanya resi yg masih perlu diproduksi/dikirim (WAREHOUSE kosong &amp; STATUS "Diproses"). 1 resi = 1 NO. PESANAN.</div>
+      ${resiTelat ? `<div style="margin-top:6px; padding:6px 12px; border-radius:8px; background:rgba(220,38,38,.08); color:#991b1b; font-size:12.5px;">&#9888; <b>${resiTelat} resi sudah lewat / jatuh tempo hari ini</b> -- kirim duluan.</div>` : ''}
+      <table class="data compact" style="margin-top:8px;">
+        <thead><tr><th>Tgl Pesan</th><th>Batas Terakhir Kirim</th><th>Sisa</th><th class="num">Resi</th><th class="num">Pcs</th><th>No. Pesanan</th></tr></thead>
+        <tbody>
+          ${data.map(r => `<tr>
+            <td>${r.tanggalPesan ? fmtTanggalPanjang(r.tanggalPesan) : '<i>tanggal tak terbaca</i>'}</td>
+            <td>${r.batas ? '<b>' + fmtTglBatasKirim(r.batas) + '</b>' : '-'}</td>
+            <td>${r.batas ? htmlChipSisaBatasKirim(r.sisaHari) : '-'}</td>
+            <td class="num"><b>${r.resi}</b></td>
+            <td class="num">${r.pcs}</td>
+            <td style="font-size:11px;"><details><summary style="cursor:pointer;">lihat ${r.resi} resi</summary>${r.daftarResi.map(esc).join('<br>')}</details></td>
+          </tr>`).join('')}
+          <tr style="font-weight:700; border-top:2px solid var(--line);"><td colspan="3">TOTAL</td><td class="num">${totalResi}</td><td class="num">${data.reduce((t, r) => t + r.pcs, 0)}</td><td></td></tr>
+        </tbody>
+      </table>
+      <div style="margin-top:8px; font-size:12px; color:var(--ink-soft);">Teks siap kirim (format WA):</div>
+      <textarea id="teksBatasKirimPO" rows="${Math.min(8, data.length + 1)}" readonly style="margin-top:4px; width:100%; max-width:560px; display:block;">${esc(teksWaBatasKirimPO(data))}</textarea>
+      <button type="button" class="btn btn-ghost" id="btnSalinBatasKirimPO" style="margin-top:6px;">Salin Teks</button>
+      <span id="salinBatasKirimMsg" style="font-size:12px; margin-left:8px; color:var(--ink-soft);"></span>
+    </div>`;
+}
+
 function htmlPreOrderListImport() {
   const rawRows = STATE.preOrderListRaw || [];
   const hasData = rawRows.length > 0;
@@ -12835,7 +13059,7 @@ function htmlPreOrderListImport() {
       </div>
       <div style="margin-top:6px; font-size:12px; color:var(--ink-soft);">
         ${STATE.preOrderListSheetFileId
-          ? `Terhubung. Terakhir diambil: ${STATE.preOrderListFetchedAt ? fmtTanggalPanjang(STATE.preOrderListFetchedAt) : 'belum pernah'}.`
+          ? `Terhubung. Terakhir diambil: <b>${labelTerakhirDiambil(STATE.preOrderListFetchedAt)}</b>.`
           : 'Belum terhubung ke Google Sheet manapun.'}
       </div>
       <div class="status-box" id="preOrderListMsg"></div>
@@ -12846,11 +13070,12 @@ function htmlPreOrderListImport() {
         <button class="btn btn-ghost" id="btnProsesPastePreOrderList" style="margin-top:6px;">Proses Teks</button>
       </div>
       ${hasData ? `
-        <div class="desc" style="margin-top:10px;">${rawRows.length} baris order terbaca (${rekapHasil.totalItemsAll} item setelah dipecah per warna/ukuran)${STATE.preOrderListFetchedAt ? ` -- diproses ${new Date(STATE.preOrderListFetchedAt).toLocaleString('id-ID')}` : ''}.</div>
+        <div class="desc" style="margin-top:10px;">${rawRows.length} baris order terbaca (${rekapHasil.totalItemsAll} item setelah dipecah per warna/ukuran)${STATE.preOrderListFetchedAt ? ` -- diproses ${fmtTanggalJam(STATE.preOrderListFetchedAt)}` : ''}.</div>
         <div class="desc" style="margin-top:2px;"><b>${rekapHasil.totalItemsResolved} dari ${rekapHasil.totalItemsAll}</b> item berhasil dicocokkan ke produk/warna/ukuran -- total qty MASIH PERLU DIPRODUKSI (WAREHOUSE kosong &amp; STATUS "Diproses"): <b>${rekapHasil.totalBelumSelesai}</b> pcs.</div>
         ${rekapHasil.totalDibatalkan ? `<div class="desc" style="margin-top:2px; color:var(--ink-soft);">${rekapHasil.totalDibatalkan} pcs dari baris bertanda warna <b>MERAH</b> di sheet (dianggap BATAL) -- tidak ikut dihitung di atas.</div>` : ''}
         ${htmlStatusSinkronPreOrderList()}
         ${rekapHasil.warnings.length ? `<div class="status-box show err" style="margin-top:6px;"><b>Peringatan (${rekapHasil.warnings.length}):</b><br>${rekapHasil.warnings.map(w => w.replace(/</g, '&lt;')).join('<br>')}</div>` : ''}
+        ${htmlBatasKirimPO(rekapHasil.batasKirim)}
         ${rekapHasil.ringkasanGrup.length ? `
         <div class="desc" style="margin-top:10px;"><b>Ringkasan yg di-PO (blm selesai) -- cocokkan ke kartu Order Produksi di tab Rekomendasi Produksi:</b><br>
           ${rekapHasil.ringkasanGrup.map(g => `${g.produkNama} - ${warnaTampilKartu(g.warna, g.produkNama)}: ${g.ukurans.map(u => `${u.ukuran} ${u.qty}`).join(', ')} (Total ${g.total} pcs)`).join('<br>')}
@@ -13032,6 +13257,15 @@ function attachListenersProduksiPO(container) {
     await withSaving(msg, `${rows.length} baris order berhasil diproses, dan otomatis disinkronkan ke Daftar PO.`, async () => { await saveState(); });
     setTimeout(() => renderProduksi(container), 700);
   });
+  const btnSalinBatas = document.getElementById('btnSalinBatasKirimPO');
+  if (btnSalinBatas) btnSalinBatas.addEventListener('click', async () => {
+    const ta = document.getElementById('teksBatasKirimPO'); const info = document.getElementById('salinBatasKirimMsg');
+    if (!ta) return;
+    let ok = false;
+    try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(ta.value); ok = true; } } catch (e) { ok = false; }
+    if (!ok) { try { ta.focus(); ta.select(); ok = document.execCommand('copy'); } catch (e) { ok = false; } }
+    if (info) info.textContent = ok ? 'Tersalin.' : 'Gagal menyalin otomatis -- teks sudah terpilih, tekan Ctrl+C.';
+  });
   const btnSinkron = document.getElementById('btnSinkronPreOrderList');
   if (btnSinkron) btnSinkron.addEventListener('click', async () => {
     const msg = document.getElementById('preOrderListMsg');
@@ -13186,6 +13420,14 @@ function htmlProduksiRekomendasi() {
             </tbody>
           </table>
           </div>
+          ${(k.batasKirim || []).length ? `
+          <div class="kartu-batas-kirim" style="margin-top:12px;">
+            <div style="font-size:11px; font-weight:700; color:var(--ink-soft); margin-bottom:4px;">BATAS KIRIM PO (MAKS. ${HARI_MAKS_PO_KIRIM} HARI DARI TANGGAL PESAN)</div>
+            <table class="data compact kartu-pivot" style="width:100%;">
+              <thead><tr><th>Tgl Pesan</th><th>Batas Kirim</th><th>PO (pcs)</th><th>Sisa</th></tr></thead>
+              <tbody>${k.batasKirim.map(b => `<tr><td style="white-space:nowrap;">${fmtTglBatasKirimSingkat(b.tanggalPesan)}</td><td style="font-weight:700; white-space:nowrap;">${fmtTglBatasKirimSingkat(b.batas)}</td><td>${b.qty}</td><td style="white-space:nowrap;">${htmlChipSisaBatasKirim(b.sisaHari)}</td></tr>`).join('')}<tr style="font-weight:700; border-top:2px solid var(--line);"><td colspan="2">TOTAL</td><td>${k.batasKirim.reduce((t, b) => t + b.qty, 0)}</td><td></td></tr></tbody>
+            </table>
+          </div>` : ''}
           ${(k.rincian || []).some(r => r.wip > 0 || r.stok > 0) ? `
           <div class="kartu-rincian" style="margin-top:12px;">
             <div style="font-size:11px; font-weight:700; color:var(--ink-soft); margin-bottom:4px;">RINCIAN: PO &minus; SEDANG DIJAHIT (JAHIT) &minus; STOK GUDANG (STOK) = SISA ORDER</div>
