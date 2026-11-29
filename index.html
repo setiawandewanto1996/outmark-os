@@ -1338,30 +1338,83 @@ function rekapBatasKirimPO(detail, sekarang) {
     return { tanggalPesan: tk, batas, sisaHari, status: statusSisaBatasKirim(sisaHari), resi: g.resiSet.size, pcs: g.pcs, daftarResi: Array.from(g.resiSet).sort(), jenis: Object.values(g.jenisMap) };
   });
 }
-// Rekap per JENIS (produk+warna+ukuran) yg masih perlu dikirim, diurutkan dari batas kirim TERDEKAT (paling mendesak di atas) --
-// Setiawan: "aku butuh rekapan jenis yang perlu dikirimnya juga agar konveksi tahu apa yang urgent". Tiap jenis memuat rincian pcs per batas kirim.
-function rekapJenisBatasKirimPO(detail, sekarang) {
-  const m = {};
-  (detail || []).forEach(d => {
-    if (!d.belumSelesai) return;
-    const jn = jenisItemPO(d); if (!jn) return;
-    const tk = d.tanggalPesan && tglKeUtcMs(String(d.tanggalPesan).slice(0, 10)) != null ? String(d.tanggalPesan).slice(0, 10) : '';
-    if (!m[jn.kunci]) m[jn.kunci] = { produkNama: jn.produkNama, produkTampil: jn.produkTampil, warna: jn.warna, ukuran: jn.ukuran, qty: 0, perTanggal: {} };
-    const q = Number(d.qty) || 0;
-    m[jn.kunci].qty += q;
-    m[jn.kunci].perTanggal[tk] = (m[jn.kunci].perTanggal[tk] || 0) + q;
+// (2026-11-29) FILTER "SAMPAI TANGGAL" -- Setiawan: "jika bisa dipilih misal aku ingin sampai tanggal berapa dulu". Berlaku utk tampilan
+// rekap (tabel resi, jenis, ringkasan, teks konveksi, blok batas kirim di kartu) -- membandingkan BATAS KIRIM (<= tanggal pilihan).
+// Hanya state tampilan sementara (tidak disimpan ke Drive, tidak mengubah qty kartu/override/kontrak). '' = semua.
+let poFilterSampaiBatas = '';
+// 'net' = PERLU PRODUKSI (stok gudang & yg sedang dijahit sudah dikurangi) | 'gross' = TOTAL PO (belum dikurangi).
+let ringkasanPoMode = 'net';
+function tglLokalIso(d) { const x = (d && typeof d.getTime === 'function') ? d : new Date(); return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0'); }
+function batasMasukFilter(batas, sampai) { return !sampai ? true : (batas ? batas <= sampai : false); }
+// (2026-11-29) Setiawan: "jika stoknya sudah ada di gudang jangan diminta untuk produksi lagi". Rekap JENIS utk konveksi memakai angka
+// SISA PRODUKSI yg SAMA dgn kartu Order Produksi: PO ditutup dulu oleh yg sedang dijahit, lalu stok gudang (hitungRekomendasiProduksi:
+// poDariWip, poDariStok), pesanan TERLAMA dianggap tertutup duluan (FIFO, infoUrgentPO). Jenis yg tertutup penuh TIDAK muncul sbg
+// kebutuhan produksi. `rows` = hitungRekomendasiProduksi().allRows (dikirim sbg parameter spy fungsi ini murni/mudah diuji).
+function rekapNetPOPerJenis(rows, sekarang) {
+  const hasil = [];
+  (rows || []).forEach(h => {
+    if (!(h.poQty > 0) || h.statusProduksi === 'stop') return;
+    const tertutup = h.poSisa != null ? Math.max(0, h.poQty - h.poSisa) : (h.wip || 0);
+    const detail = infoUrgentPO(h.poRincian || [], tertutup, sekarang).detail;
+    const perTgl = {}; let tanpaTanggalQty = 0;
+    detail.forEach(d => {
+      if (!(d.sisa > 0)) return;
+      const tk = d.tanggal && tglKeUtcMs(d.tanggal) != null ? String(d.tanggal).slice(0, 10) : '';
+      if (!tk) { tanpaTanggalQty += d.sisa; return; }
+      perTgl[tk] = (perTgl[tk] || 0) + d.sisa;
+    });
+    const rincian = Object.keys(perTgl).sort().map(tk => { const batas = batasKirimPO(tk); return { tanggalPesan: tk, batas, qty: perTgl[tk], sisaHari: sisaHariBatasKirim(batas, sekarang) }; });
+    const prod = findProduct(h.produkNama);
+    hasil.push({ produkNama: h.produkNama, produkTampil: (prod && prod.namaTampilan) || h.produkNama, warnaAsli: h.warna, warna: warnaTampilKartu(h.warna, h.produkNama), ukuran: h.ukuran, poQty: h.poQty, dariStok: h.poDariStok || 0, dariJahit: h.poDariWip || 0, sisa: h.poSisa != null ? h.poSisa : Math.max(0, h.poQty - tertutup), rincian, tanpaTanggalQty });
   });
-  return Object.values(m).map(x => {
-    const tgls = Object.keys(x.perTanggal).filter(Boolean).sort();
-    const rincian = tgls.map(tk => { const batas = batasKirimPO(tk); return { tanggalPesan: tk, batas, qty: x.perTanggal[tk], sisaHari: sisaHariBatasKirim(batas, sekarang) }; });
-    const tanpaTgl = x.perTanggal[''] || 0;
-    const batasTerdekat = rincian.length ? rincian[0].batas : null;
+  return hasil;
+}
+// Terapkan filter "sampai tanggal": qty = jumlah sisa produksi yg batas kirimnya <= pilihan; jenis tanpa sisa dibuang; urut paling mendesak.
+// Tanpa filter, qty yg tanggal pesannya tak terbaca ikut dihitung (dgn filter tidak, krn tak bisa dinilai).
+function jenisNetUntukTampil(jenisNet, sampai) {
+  return (jenisNet || []).map(x => {
+    const rincian = x.rincian.filter(r => batasMasukFilter(r.batas, sampai));
+    const tanpa = sampai ? 0 : (x.tanpaTanggalQty || 0);
+    const qty = rincian.reduce((t, r) => t + r.qty, 0) + tanpa;
     const sisaHari = rincian.length ? rincian[0].sisaHari : null;
-    return { produkNama: x.produkNama, produkTampil: x.produkTampil, warna: x.warna, ukuran: x.ukuran, qty: x.qty, batasTerdekat, sisaHari, status: statusSisaBatasKirim(sisaHari), rincian, tanpaTanggalQty: tanpaTgl };
-  }).sort((a, b) => {
+    return Object.assign({}, x, { rincian, tanpaTanggalQty: tanpa, qty, batasTerdekat: rincian.length ? rincian[0].batas : null, sisaHari, status: statusSisaBatasKirim(sisaHari) });
+  }).filter(x => x.qty > 0).sort((a, b) => {
     const sa = a.sisaHari == null ? 1e9 : a.sisaHari, sb = b.sisaHari == null ? 1e9 : b.sisaHari;
     return sa - sb || b.qty - a.qty || (a.produkTampil + a.warna + a.ukuran < b.produkTampil + b.warna + b.ukuran ? -1 : 1);
   });
+}
+// Kelompokkan jenis (hasil jenisNetUntukTampil) per BATAS KIRIM -> bentuk yg dipakai teksKonveksiBatasKirimPO.
+function kelompokJenisNetPerBatas(jenisTampil) {
+  const m = {};
+  (jenisTampil || []).forEach(x => x.rincian.forEach(r => {
+    if (!m[r.batas]) m[r.batas] = { tanggalPesan: r.tanggalPesan, batas: r.batas, sisaHari: r.sisaHari, map: {} };
+    const k = x.produkNama + '||' + x.warnaAsli + '||' + x.ukuran;
+    if (!m[r.batas].map[k]) m[r.batas].map[k] = { produkTampil: x.produkTampil, warna: x.warna, ukuran: x.ukuran, qty: 0 };
+    m[r.batas].map[k].qty += r.qty;
+  }));
+  return Object.keys(m).sort().map(b => ({ tanggalPesan: m[b].tanggalPesan, batas: b, sisaHari: m[b].sisaHari, jenis: Object.values(m[b].map) }));
+}
+// Bentuk "ringkasanGrup" (produkNama, warna, ukurans[], total) dari data jenis NET / dari detail sheet (TOTAL PO) -- utk tabel Ringkasan.
+function ringkasanGrupDariJenisNet(jenisTampil) {
+  const m = {};
+  (jenisTampil || []).forEach(x => {
+    const k = x.produkNama + '||' + x.warnaAsli;
+    if (!m[k]) m[k] = { produkNama: x.produkNama, warna: x.warnaAsli, ukurans: [], total: 0 };
+    m[k].ukurans.push({ ukuran: x.ukuran, qty: x.qty }); m[k].total += x.qty;
+  });
+  return Object.values(m).sort((a, b) => b.total - a.total);
+}
+function ringkasanGrupDariDetail(detail, sampai) {
+  const m = {};
+  (detail || []).forEach(d => {
+    if (!d.belumSelesai || !d.produkNama) return;
+    if (sampai) { const tk = d.tanggalPesan ? String(d.tanggalPesan).slice(0, 10) : ''; if (!(tglKeUtcMs(tk) != null && batasMasukFilter(batasKirimPO(tk), sampai))) return; }
+    const wk = warnaKanonis(d.warna || ''); const uk = ukuranKanonis(d.produkNama, d.ukuranLabel || '');
+    const k = d.produkNama + '||' + wk;
+    if (!m[k]) m[k] = { produkNama: d.produkNama, warna: wk, perUk: {}, total: 0 };
+    m[k].perUk[uk] = (m[k].perUk[uk] || 0) + (Number(d.qty) || 0); m[k].total += Number(d.qty) || 0;
+  });
+  return Object.values(m).map(x => ({ produkNama: x.produkNama, warna: x.warna, ukurans: Object.keys(x.perUk).map(u => ({ ukuran: u, qty: x.perUk[u] })), total: x.total })).sort((a, b) => b.total - a.total);
 }
 // Teks utk KONVEKSI, dikelompokkan per batas kirim (yg paling mendesak di atas), mis.
 //   Batas kirim 1 Desember (H-2) - 1 pcs
@@ -1456,7 +1509,7 @@ function hitungRekapPreOrderList(rawRows, warnaBarisMap) {
   });
   const ringkasanGrup = Object.values(ringkasanGrupMap).sort((a, b) => b.total - a.total);
   const totalItemsResolved = detail.length;
-  return { detail, rekap, ringkasanGrup, batasKirim: rekapBatasKirimPO(detail), jenisBatasKirim: rekapJenisBatasKirimPO(detail), warnings: Array.from(warningsSet), totalBaris: (rawRows || []).length, totalBelumSelesai, totalItemsAll, totalItemsResolved, totalDibatalkan };
+  return { detail, rekap, ringkasanGrup, batasKirim: rekapBatasKirimPO(detail), warnings: Array.from(warningsSet), totalBaris: (rawRows || []).length, totalBelumSelesai, totalItemsAll, totalItemsResolved, totalDibatalkan };
 }
 
 // Sinkronkan hasil rekap ke STATE.produksiPO -- entri lama hasil import ini (ditandai sumberImport=
@@ -13079,17 +13132,32 @@ function htmlStatusSinkronPreOrderList() {
 
 // Panel "Batas Kirim PO" (lihat komentar HARI_MAKS_PO_KIRIM): per TANGGAL PESAN -> batas terakhir kirim, sisa hari, jumlah resi,
 // daftar resi (klik utk buka) + teks WA siap salin. Sisa hari dihitung ulang tiap tampil (relatif hari ini).
-function htmlBatasKirimPO(rekap, jenisRekap) {
+// + pilihan "sampai tanggal" (filter tampilan) + rekap JENIS yg perlu diproduksi (htmlJenisBatasKirimPO).
+function htmlBatasKirimPO(rekap, jenisNet) {
   if (!rekap || !rekap.length) return '';
-  const data = rekap;
+  const sampai = poFilterSampaiBatas;
+  const data = rekap.filter(r => batasMasukFilter(r.batas, sampai));
   const totalResi = data.reduce((t, r) => t + r.resi, 0);
   const resiTelat = data.filter(r => r.status === 'terlambat' || r.status === 'hariini').reduce((t, r) => t + r.resi, 0);
   const esc = (x) => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const bar = `
+      <div id="poFilterBar" style="margin-top:8px; padding:8px 12px; border-radius:10px; background:rgba(15,118,110,.07); display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <span style="font-size:12.5px; font-weight:600;">Tampilkan batas kirim sampai tanggal:</span>
+        <input type="date" id="poSampaiTanggal" value="${esc(sampai)}" style="width:auto; margin:0;">
+        <button type="button" class="btn ${!sampai ? 'btn-primary' : 'btn-ghost'}" data-po-sampai-hari="semua" style="padding:3px 10px; font-size:12px;">Semua</button>
+        <button type="button" class="btn btn-ghost" data-po-sampai-hari="3" style="padding:3px 10px; font-size:12px;">3 hari lagi</button>
+        <button type="button" class="btn btn-ghost" data-po-sampai-hari="7" style="padding:3px 10px; font-size:12px;">7 hari lagi</button>
+        <span style="font-size:11.5px; color:var(--ink-soft);">${sampai ? `Menampilkan yg batas kirimnya sampai <b>${fmtTanggalPanjang(sampai)}</b> (tabel, jenis, ringkasan &amp; teks konveksi).` : 'Menampilkan semua batas kirim.'}</span>
+      </div>`;
   return `
     <div id="panelBatasKirimPO" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--line);">
       <div style="font-weight:700;">Batas Kirim PO (estimasi maks. ${HARI_MAKS_PO_KIRIM} hari)</div>
       <div class="desc" style="margin-top:2px;">Dihitung dari <b>tanggal pesan</b>: hari pesan = hari ke-1, jadi batas terakhir kirim = tanggal pesan + ${HARI_MAKS_PO_KIRIM - 1} hari. Hanya resi yg masih perlu diproduksi/dikirim (WAREHOUSE kosong &amp; STATUS "Diproses"). 1 resi = 1 NO. PESANAN.</div>
+      ${bar}
+      ${htmlJenisBatasKirimPO(jenisNet, sampai)}
       ${resiTelat ? `<div style="margin-top:6px; padding:6px 12px; border-radius:8px; background:rgba(220,38,38,.08); color:#991b1b; font-size:12.5px;">&#9888; <b>${resiTelat} resi sudah lewat / jatuh tempo hari ini</b> -- kirim duluan.</div>` : ''}
+      <div style="margin-top:12px; font-weight:700;">Resi per tanggal pesan</div>
+      ${!data.length ? `<div class="empty-note" style="margin-top:8px;">Tidak ada resi dengan batas kirim sampai ${fmtTanggalPanjang(sampai)}.</div>` : `
       <table class="data compact" style="margin-top:8px;">
         <thead><tr><th>Tgl Pesan</th><th>Batas Terakhir Kirim</th><th>Sisa</th><th class="num">Resi</th><th class="num">Pcs</th><th>No. Pesanan</th></tr></thead>
         <tbody>
@@ -13107,24 +13175,31 @@ function htmlBatasKirimPO(rekap, jenisRekap) {
       <div style="margin-top:8px; font-size:12px; color:var(--ink-soft);">Teks siap kirim (format WA):</div>
       <textarea id="teksBatasKirimPO" rows="${Math.min(8, data.length + 1)}" readonly style="margin-top:4px; width:100%; max-width:560px; display:block;">${esc(teksWaBatasKirimPO(data))}</textarea>
       <button type="button" class="btn btn-ghost" id="btnSalinBatasKirimPO" style="margin-top:6px;">Salin Teks</button>
-      <span id="salinBatasKirimMsg" style="font-size:12px; margin-left:8px; color:var(--ink-soft);"></span>
-      ${htmlJenisBatasKirimPO(jenisRekap, data)}
+      <span id="salinBatasKirimMsg" style="font-size:12px; margin-left:8px; color:var(--ink-soft);"></span>`}
     </div>`;
 }
 
-// Rekap jenis (produk+warna+ukuran) yg perlu dikirim -- paling mendesak di atas -- + teks utk konveksi. Lihat rekapJenisBatasKirimPO.
-function htmlJenisBatasKirimPO(jenisRekap, dataTanggal) {
-  if (!jenisRekap || !jenisRekap.length) return '';
+// Rekap jenis (produk+warna+ukuran) yg PERLU DIPRODUKSI -- stok gudang & yg sedang dijahit SUDAH dikurangi -- paling mendesak di atas,
+// + teks utk konveksi. Lihat rekapNetPOPerJenis / jenisNetUntukTampil.
+function htmlJenisBatasKirimPO(jenisNet, sampai) {
+  if (!jenisNet || !jenisNet.length) return '';
   const esc = (x) => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
-  const totalPcs = jenisRekap.reduce((t, x) => t + x.qty, 0);
+  const tampil = jenisNetUntukTampil(jenisNet, sampai);
+  const totalPcs = tampil.reduce((t, x) => t + x.qty, 0);
+  const poTotal = jenisNet.reduce((t, x) => t + x.poQty, 0), dariStok = jenisNet.reduce((t, x) => t + x.dariStok, 0), dariJahit = jenisNet.reduce((t, x) => t + x.dariJahit, 0), perluTotal = jenisNet.reduce((t, x) => t + x.sisa, 0);
+  const stokItems = jenisNet.filter(x => x.dariStok > 0);
+  const stokPerProduk = {};
+  stokItems.forEach(x => { (stokPerProduk[x.produkTampil] = stokPerProduk[x.produkTampil] || []).push({ warna: x.warna, ukuran: x.ukuran, qty: x.dariStok }); });
   return `
-      <div id="panelJenisBatasKirim" style="margin-top:16px; padding-top:12px; border-top:1px dashed var(--line);">
-        <div style="font-weight:700;">Jenis yang Perlu Dikirim (paling mendesak di atas)</div>
-        <div class="desc" style="margin-top:2px;">Diurutkan dari <b>batas kirim terdekat</b>. Kolom "Rincian" = pcs per batas kirim. Utk konveksi: jenis yg batasnya paling dekat dikerjakan duluan.</div>
+      <div id="panelJenisBatasKirim" style="margin-top:12px; padding-bottom:12px; border-bottom:1px dashed var(--line);">
+        <div style="font-weight:700;">Jenis yang Perlu Diproduksi (paling mendesak di atas)</div>
+        <div class="desc" style="margin-top:2px;">Angkanya sama dgn kartu Order Produksi: <b>stok gudang &amp; yg sedang dijahit sudah dikurangi</b> (pesanan terlama dianggap tertutup duluan) &mdash; jenis yg stoknya sudah ada <b>tidak diminta produksi lagi</b>. Diurutkan dari batas kirim terdekat.</div>
+        <div style="margin-top:6px; padding:6px 12px; border-radius:8px; background:rgba(15,118,110,.07); font-size:12.5px;">Total PO <b>${poTotal}</b> pcs &minus; stok gudang <b>${dariStok}</b> pcs &minus; sedang dijahit <b>${dariJahit}</b> pcs = perlu produksi <b>${perluTotal}</b> pcs${sampai ? ` &nbsp;&middot;&nbsp; batas kirim sampai ${fmtTanggalPanjang(sampai)}: <b>${totalPcs}</b> pcs` : ''}.</div>
+        ${!tampil.length ? `<div class="empty-note" style="margin-top:8px;">${sampai ? 'Tidak ada jenis yg perlu diproduksi dgn batas kirim sampai ' + fmtTanggalPanjang(sampai) + '.' : 'Semua PO sudah tertutup stok gudang / yg sedang dijahit -- tidak ada yg perlu diproduksi.'}</div>` : `
         <table class="data compact" style="margin-top:8px;">
-          <thead><tr><th>Produk</th><th>Warna</th><th>Ukuran</th><th class="num">Pcs</th><th>Batas Terdekat</th><th>Sisa</th><th>Rincian per batas kirim</th></tr></thead>
+          <thead><tr><th>Produk</th><th>Warna</th><th>Ukuran</th><th class="num">Perlu Produksi</th><th>Batas Terdekat</th><th>Sisa</th><th>Rincian per batas kirim</th></tr></thead>
           <tbody>
-            ${jenisRekap.map(x => `<tr>
+            ${tampil.map(x => `<tr>
               <td>${esc(x.produkTampil)}</td><td>${esc(x.warna)}</td><td>${esc(x.ukuran)}</td>
               <td class="num"><b>${x.qty}</b></td>
               <td>${x.batasTerdekat ? '<b>' + fmtTglBatasKirim(x.batasTerdekat) + '</b>' : '-'}</td>
@@ -13135,16 +13210,72 @@ function htmlJenisBatasKirimPO(jenisRekap, dataTanggal) {
           </tbody>
         </table>
         <div style="margin-top:8px; font-size:12px; color:var(--ink-soft);">Teks untuk konveksi (per batas kirim):</div>
-        <textarea id="teksJenisBatasKirim" rows="8" readonly style="margin-top:4px; width:100%; max-width:560px; display:block;">${esc(teksKonveksiBatasKirimPO(dataTanggal))}</textarea>
+        <textarea id="teksJenisBatasKirim" rows="8" readonly style="margin-top:4px; width:100%; max-width:560px; display:block;">${esc(teksKonveksiBatasKirimPO(kelompokJenisNetPerBatas(tampil)))}</textarea>
         <button type="button" class="btn btn-ghost" id="btnSalinJenisBatasKirim" style="margin-top:6px;">Salin Teks Konveksi</button>
-        <span id="salinJenisBatasKirimMsg" style="font-size:12px; margin-left:8px; color:var(--ink-soft);"></span>
+        <span id="salinJenisBatasKirimMsg" style="font-size:12px; margin-left:8px; color:var(--ink-soft);"></span>`}
+        ${stokItems.length ? `<details id="detailStokAda" style="margin-top:10px; font-size:12px;"><summary style="cursor:pointer; font-weight:600; color:#92400e;">Stok sudah ada &mdash; tinggal kemas &amp; kirim, tidak perlu produksi (${dariStok} pcs)</summary><div style="margin-top:4px; line-height:1.6;">${Object.keys(stokPerProduk).sort().map(pn => `<b>${esc(pn)}</b> &mdash; ${esc(teksJenisPerWarna(stokPerProduk[pn]))}`).join('<br>')}</div></details>` : ''}
       </div>`;
+}
+
+// (2026-11-29) Ringkasan yg di-PO -- Setiawan: "buat agar lebih mudah dibaca, dikelompokkan, per SIZE pakai kolom biar ga pusing".
+// Sebelumnya 1 baris teks per produk+warna ("ROVEE - HITAM: S/M 10, L/XL 6, XXL 4 (Total 20 pcs)"); sekarang 1 tabel per PRODUK:
+// baris = WARNA, kolom = SIZE (urut S/M -> L/XL -> XXL), kolom TOTAL + baris TOTAL. HANYA tampilan -- angka sama dgn ringkasanGrup.
+function pivotRingkasanPO(ringkasanGrup) {
+  const perProduk = {};
+  (ringkasanGrup || []).forEach(g => {
+    if (!perProduk[g.produkNama]) perProduk[g.produkNama] = { produkNama: g.produkNama, warnaMap: {}, ukuranSet: new Set(), total: 0 };
+    const pp = perProduk[g.produkNama];
+    const wm = pp.warnaMap[g.warna] = pp.warnaMap[g.warna] || { warna: g.warna, perUkuran: {}, total: 0 };
+    (g.ukurans || []).forEach(u => { pp.ukuranSet.add(u.ukuran); wm.perUkuran[u.ukuran] = (wm.perUkuran[u.ukuran] || 0) + u.qty; wm.total += u.qty; pp.total += u.qty; });
+  });
+  return Object.values(perProduk).map(pp => {
+    const ukuranCols = urutkanUkuranStandarDulu(Array.from(pp.ukuranSet));
+    const baris = Object.values(pp.warnaMap).sort((a, b) => b.total - a.total || (a.warna < b.warna ? -1 : 1)).map(w => ({ warna: warnaTampilKartu(w.warna, pp.produkNama), perUkuran: w.perUkuran, total: w.total }));
+    const totalPerUkuran = {};
+    ukuranCols.forEach(u => { totalPerUkuran[u] = baris.reduce((t, b) => t + (b.perUkuran[u] || 0), 0); });
+    const prod = findProduct(pp.produkNama);
+    return { produkNama: pp.produkNama, produkTampil: (prod && prod.namaTampilan) || pp.produkNama, ukuranCols, baris, totalPerUkuran, total: pp.total };
+  }).sort((a, b) => b.total - a.total || (a.produkNama < b.produkNama ? -1 : 1));
+}
+// mode 'net' (default) = perlu produksi (stok & jahit dikurangi); 'gross' = total PO. `sampai` = filter batas kirim (hanya utk keterangan).
+function htmlRingkasanPO(ringkasanGrup, mode, sampai) {
+  const md = mode === 'gross' ? 'gross' : 'net';
+  const piv = pivotRingkasanPO(ringkasanGrup);
+  if (!piv.length && md === 'gross' && !sampai) return '';
+  const esc = (x) => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const grand = piv.reduce((t, x) => t + x.total, 0);
+  const judul = md === 'net' ? 'Ringkasan perlu diproduksi (stok gudang &amp; yg sedang dijahit sudah dikurangi)' : 'Ringkasan total PO (blm selesai, belum dikurangi stok &amp; jahit)';
+  return `
+        <div id="ringkasanPO" data-mode="${md}" style="margin-top:12px;">
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <div class="desc" style="margin:0;"><b>${judul}</b> &nbsp;&middot;&nbsp; total ${grand} pcs${sampai ? ` &nbsp;&middot;&nbsp; batas kirim sampai ${fmtTanggalPanjang(sampai)}` : ''}</div>
+            <button type="button" class="btn ${md === 'net' ? 'btn-primary' : 'btn-ghost'}" data-ringkasan-mode="net" style="padding:3px 10px; font-size:12px;">Perlu produksi</button>
+            <button type="button" class="btn ${md === 'gross' ? 'btn-primary' : 'btn-ghost'}" data-ringkasan-mode="gross" style="padding:3px 10px; font-size:12px;">Total PO</button>
+          </div>
+          ${!piv.length ? `<div class="empty-note" style="margin-top:8px;">${sampai ? 'Tidak ada yg perlu diproduksi dgn batas kirim sampai ' + fmtTanggalPanjang(sampai) + '.' : 'Semua PO sudah tertutup stok gudang / yg sedang dijahit -- tidak ada yg perlu diproduksi.'}</div>` : `
+          <div style="display:flex; flex-wrap:wrap; gap:14px; margin-top:8px;">
+            ${piv.map(pr => `
+            <div class="ringkasan-po-produk" data-produk="${esc(pr.produkNama)}" style="min-width:260px; max-width:100%; overflow-x:auto;">
+              <div style="font-weight:700; margin-bottom:4px;">${esc(pr.produkTampil)} <span style="font-weight:500; color:var(--ink-soft); font-size:12px;">&mdash; ${pr.total} pcs</span></div>
+              <table class="data compact" style="width:auto; min-width:100%;">
+                <thead><tr><th>Warna</th>${pr.ukuranCols.map(u => `<th class="num">${esc(u)}</th>`).join('')}<th class="num">Total</th></tr></thead>
+                <tbody>
+                  ${pr.baris.map(b => `<tr><td>${esc(b.warna)}</td>${pr.ukuranCols.map(u => `<td class="num">${b.perUkuran[u] ? '<b>' + b.perUkuran[u] + '</b>' : '<span style="color:var(--ink-soft);">-</span>'}</td>`).join('')}<td class="num"><b>${b.total}</b></td></tr>`).join('')}
+                  <tr style="font-weight:700; border-top:2px solid var(--line);"><td>TOTAL</td>${pr.ukuranCols.map(u => `<td class="num">${pr.totalPerUkuran[u]}</td>`).join('')}<td class="num">${pr.total}</td></tr>
+                </tbody>
+              </table>
+            </div>`).join('')}
+          </div>`}
+        </div>`;
 }
 
 function htmlPreOrderListImport() {
   const rawRows = STATE.preOrderListRaw || [];
   const hasData = rawRows.length > 0;
   const rekapHasil = hasData ? hitungRekapPreOrderList(rawRows) : null;
+  // (2026-11-29) angka NET (stok gudang & jahit dikurangi) dari pipeline yg sama dgn kartu Order Produksi + filter "sampai tanggal".
+  const jenisNet = hasData ? rekapNetPOPerJenis(hitungRekomendasiProduksi().allRows, new Date()) : [];
+  const grupRingkasan = !hasData ? [] : (ringkasanPoMode === 'gross' ? ringkasanGrupDariDetail(rekapHasil.detail, poFilterSampaiBatas) : ringkasanGrupDariJenisNet(jenisNetUntukTampil(jenisNet, poFilterSampaiBatas)));
   return `
     <div class="panel">
       <h2>Impor Pre-Order List (Rovee)</h2>
@@ -13171,11 +13302,8 @@ function htmlPreOrderListImport() {
         ${rekapHasil.totalDibatalkan ? `<div class="desc" style="margin-top:2px; color:var(--ink-soft);">${rekapHasil.totalDibatalkan} pcs dari baris bertanda warna <b>MERAH</b> di sheet (dianggap BATAL) -- tidak ikut dihitung di atas.</div>` : ''}
         ${htmlStatusSinkronPreOrderList()}
         ${rekapHasil.warnings.length ? `<div class="status-box show err" style="margin-top:6px;"><b>Peringatan (${rekapHasil.warnings.length}):</b><br>${rekapHasil.warnings.map(w => w.replace(/</g, '&lt;')).join('<br>')}</div>` : ''}
-        ${htmlBatasKirimPO(rekapHasil.batasKirim, rekapHasil.jenisBatasKirim)}
-        ${rekapHasil.ringkasanGrup.length ? `
-        <div class="desc" style="margin-top:10px;"><b>Ringkasan yg di-PO (blm selesai) -- cocokkan ke kartu Order Produksi di tab Rekomendasi Produksi:</b><br>
-          ${rekapHasil.ringkasanGrup.map(g => `${g.produkNama} - ${warnaTampilKartu(g.warna, g.produkNama)}: ${g.ukurans.map(u => `${u.ukuran} ${u.qty}`).join(', ')} (Total ${g.total} pcs)`).join('<br>')}
-        </div>` : ''}
+        ${htmlBatasKirimPO(rekapHasil.batasKirim, jenisNet)}
+        ${htmlRingkasanPO(grupRingkasan, ringkasanPoMode, poFilterSampaiBatas)}
         ${rekapHasil.rekap.length ? `
         <table class="data compact" style="margin-top:10px;">
           <thead><tr><th>Produk</th><th>Warna</th><th>Ukuran</th><th class="num">Qty Blm Selesai</th></tr></thead>
@@ -13365,6 +13493,14 @@ function attachListenersProduksiPO(container) {
       if (info) info.textContent = ok ? 'Tersalin.' : 'Gagal menyalin otomatis -- teks sudah terpilih, tekan Ctrl+C.';
     });
   };
+  const inpSampaiTgl = document.getElementById('poSampaiTanggal');
+  if (inpSampaiTgl) inpSampaiTgl.addEventListener('change', () => { poFilterSampaiBatas = inpSampaiTgl.value || ''; renderProduksi(container); });
+  container.querySelectorAll('[data-po-sampai-hari]').forEach(btn => btn.addEventListener('click', () => {
+    const v = btn.dataset.poSampaiHari;
+    if (v === 'semua') poFilterSampaiBatas = ''; else { const d = new Date(); d.setDate(d.getDate() + Number(v)); poFilterSampaiBatas = tglLokalIso(d); }
+    renderProduksi(container);
+  }));
+  container.querySelectorAll('[data-ringkasan-mode]').forEach(btn => btn.addEventListener('click', () => { ringkasanPoMode = btn.dataset.ringkasanMode === 'gross' ? 'gross' : 'net'; renderProduksi(container); }));
   pasangSalin('btnSalinBatasKirimPO', 'teksBatasKirimPO', 'salinBatasKirimMsg');
   pasangSalin('btnSalinJenisBatasKirim', 'teksJenisBatasKirim', 'salinJenisBatasKirimMsg');
   const btnSinkron = document.getElementById('btnSinkronPreOrderList');
@@ -13521,12 +13657,13 @@ function htmlProduksiRekomendasi() {
             </tbody>
           </table>
           </div>
-          ${(k.batasKirim || []).length ? `
+          ${(() => { const bkAll = k.batasKirim || []; const bkF = bkAll.filter(b => batasMasukFilter(b.batas, poFilterSampaiBatas)); return poFilterSampaiBatas && bkAll.length && !bkF.length ? `<div class="desc kartu-batas-kirim-kosong" style="margin-top:8px; font-size:11px;">Batas kirim PO: tidak ada yg jatuh tempo sampai ${fmtTanggalPanjang(poFilterSampaiBatas)}.</div>` : ''; })()}
+          ${(k.batasKirim || []).filter(b => batasMasukFilter(b.batas, poFilterSampaiBatas)).length ? `
           <div class="kartu-batas-kirim" style="margin-top:12px;">
-            <div style="font-size:11px; font-weight:700; color:var(--ink-soft); margin-bottom:4px;">BATAS KIRIM PO &mdash; JENIS YG HARUS JADI (URUT PALING MENDESAK)</div>
+            <div style="font-size:11px; font-weight:700; color:var(--ink-soft); margin-bottom:4px;">BATAS KIRIM PO${poFilterSampaiBatas ? ' SAMPAI ' + fmtTanggalPanjang(poFilterSampaiBatas).toUpperCase() : ''} &mdash; JENIS YG HARUS JADI (URUT PALING MENDESAK)</div>
             <table class="data compact kartu-pivot" style="width:100%;">
               <thead><tr><th>Batas Kirim</th><th>Jenis (warna: ukuran qty)</th><th>Pcs</th></tr></thead>
-              <tbody>${k.batasKirim.map(b => `<tr><td style="white-space:nowrap; vertical-align:top;"><b>${fmtTglBatasKirimSingkat(b.batas)}</b><br>${htmlChipSisaBatasKirim(b.sisaHari)}</td><td style="font-size:11.5px; line-height:1.5; text-align:left;">${teksJenisPerWarna(b.jenis).split(' \u00b7 ').join('<br>')}</td><td style="font-weight:700; vertical-align:top;">${b.qty}</td></tr>`).join('')}<tr style="font-weight:700; border-top:2px solid var(--line);"><td colspan="2">TOTAL</td><td>${k.batasKirim.reduce((t, b) => t + b.qty, 0)}</td></tr></tbody>
+              <tbody>${k.batasKirim.filter(b => batasMasukFilter(b.batas, poFilterSampaiBatas)).map(b => `<tr><td style="white-space:nowrap; vertical-align:top;"><b>${fmtTglBatasKirimSingkat(b.batas)}</b><br>${htmlChipSisaBatasKirim(b.sisaHari)}</td><td style="font-size:11.5px; line-height:1.5; text-align:left;">${teksJenisPerWarna(b.jenis).split(' \u00b7 ').join('<br>')}</td><td style="font-weight:700; vertical-align:top;">${b.qty}</td></tr>`).join('')}<tr style="font-weight:700; border-top:2px solid var(--line);"><td colspan="2">TOTAL</td><td>${k.batasKirim.filter(b => batasMasukFilter(b.batas, poFilterSampaiBatas)).reduce((t, b) => t + b.qty, 0)}</td></tr></tbody>
             </table>
             <div style="font-size:10.5px; color:var(--ink-soft); margin-top:3px;">Pcs = sisa order setelah dikurangi yg sedang dijahit &amp; stok gudang (pesanan terlama dianggap tertutup duluan).</div>
           </div>` : ''}
