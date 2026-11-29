@@ -1122,6 +1122,33 @@ function parsePreOrderListRovee(text) {
 // 1 baris sheet PO = 1 ORDER, tapi bisa berisi >1 item warna beda (qty tercampur dlm 1 sel, mis. "MB, XXL: 1
 // \nBM, XXL: 1") -- ledakkan jadi item2 terpisah {warnaRaw, sizeRaw, qty}. Baris normal (qty cuma angka polos)
 // tetap 1 item, pakai warna/size level baris apa adanya.
+// (2026-11-29) Pisahkan "WARNA SIZE" yg digabung SPASI dlm 1 baris QTY kombo (mis. "Black L/XL") jadi warna + size.
+// BUG nyata (Setiawan, order 261128FFE32UH0, screenshot peringatan: Warna "Black L/XL" & "Maroon L/XL" tidak ketemu): kode
+// lama HANYA bisa memisah kalau akhiran teks == SIZE level-baris (row.sizeRaw). Kalau size item ke-N BEDA dari size
+// baris sheet (mis. baris "S/M" tapi item "Black L/XL"), akhiran tidak cocok -> seluruh "Black L/XL" dianggap NAMA WARNA
+// -> tidak ketemu di Kode Warna, dan size item salah diisi size baris. Sekarang: coba size baris dulu, lalu daftar size
+// dikenal (SIZES + S/M, L/XL, XL/XXL + pola "X/Y"), akhiran harus didahului spasi. Tidak ada yg cocok -> perilaku lama.
+function pisahWarnaDanSizeTeksPreOrder(teks, sizeBaris) {
+  const t = String(teks == null ? '' : teks).trim();
+  const kandidat = [];
+  if (sizeBaris) kandidat.push(String(sizeBaris).trim());
+  SIZES.concat(['S/M', 'L/XL', 'XL/XXL']).forEach(x => kandidat.push(x));
+  const mGaris = t.match(/\s+([A-Za-z0-9]{1,3}\s*\/\s*[A-Za-z0-9]{1,3})$/);
+  if (mGaris) kandidat.push(mGaris[1].trim());
+  kandidat.sort((a, b) => b.length - a.length);
+  const tUp = t.toUpperCase();
+  for (const c of kandidat) {
+    if (!c) continue;
+    const cUp = c.toUpperCase();
+    if (!tUp.endsWith(cUp)) continue;
+    const awal = t.length - c.length;
+    if (awal === 0) continue; // seluruh teks = size, tidak ada warna -> bukan pola ini
+    if (!/\s/.test(t[awal - 1])) continue; // akhiran harus kata sendiri (jangan potong tengah kata mis. "...ML")
+    return { warna: t.slice(0, awal).trim(), size: t.slice(awal).trim() };
+  }
+  return { warna: t, size: (sizeBaris && String(sizeBaris).trim()) || t };
+}
+
 function ledakkanBarisPreOrder(row) {
   const qtyRaw = row.qtyRaw || '';
   if (qtyRaw.includes(':')) {
@@ -1150,11 +1177,8 @@ function ledakkanBarisPreOrder(row) {
         const kandidatArtikel = sebelumTitikDua.slice(0, idxKoma).trim().toUpperCase();
         if (artikelKomboSet.includes(kandidatArtikel)) {
           const sisanya = sebelumTitikDua.slice(idxKoma + 1).trim();
-          let warnaRaw = sisanya;
-          if (sizeBarisNorm && sisanya.toUpperCase().endsWith(sizeBarisNorm.toUpperCase())) {
-            warnaRaw = sisanya.slice(0, sisanya.length - sizeBarisNorm.length).trim();
-          }
-          items.push({ warnaRaw, sizeRaw: sizeBarisNorm || sisanya, qty, artikelOverride: kandidatArtikel });
+          const pisah = pisahWarnaDanSizeTeksPreOrder(sisanya, sizeBarisNorm);
+          items.push({ warnaRaw: pisah.warna, sizeRaw: pisah.size, qty, artikelOverride: kandidatArtikel });
           return;
         }
       }
@@ -9959,6 +9983,59 @@ function hapusMutasi(id) {
   if (m) hapusEntriTerkaitMutasi(m);
   STATE.mutasiBank = (STATE.mutasiBank || []).filter(x => x.id !== id);
 }
+// Buang entri Biaya Operasional / Investasi-Dividen yg ditandai berasal dari mutasi (sumberMutasiId) tapi transaksi mutasinya
+// sudah tidak ada (yatim) -> sumber angka salah di PNL. Hanya menyentuh entri bertanda sumberMutasiId; entri manual tidak pernah disentuh.
+function bersihkanEntriYatimMutasi() {
+  const ada = new Set((STATE.mutasiBank || []).map(m => m.id));
+  let n = 0;
+  const simpan = (e) => { if (e && e.sumberMutasiId && !ada.has(e.sumberMutasiId)) { n++; return false; } return true; };
+  STATE.biayaOperasional = (STATE.biayaOperasional || []).filter(simpan);
+  STATE.alokasiProfit = (STATE.alokasiProfit || []).filter(simpan);
+  return n;
+}
+// Hapus banyak transaksi sekaligus (+ entri tertaut di PNL). Mengembalikan jumlah transaksi yg terhapus.
+function hapusMutasiBanyak(ids) {
+  const set = new Set(ids || []);
+  let n = 0;
+  (STATE.mutasiBank || []).forEach(m => { if (set.has(m.id)) { hapusEntriTerkaitMutasi(m); n++; } });
+  STATE.mutasiBank = (STATE.mutasiBank || []).filter(m => !set.has(m.id));
+  bersihkanEntriYatimMutasi();
+  return n;
+}
+function hapusMutasiPerFile(namaFile) {
+  const kunci = namaFile || '';
+  return hapusMutasiBanyak((STATE.mutasiBank || []).filter(m => (m.sumberFile || '') === kunci).map(m => m.id));
+}
+function hapusSemuaMutasi() {
+  return hapusMutasiBanyak((STATE.mutasiBank || []).map(m => m.id));
+}
+// Kembalikan ke "Belum ditentukan": entri tertaut di PNL dibuang, transaksi mutasinya TETAP ada. Mengembalikan jumlah yg direset.
+function resetKlasifikasiMutasi(ids) {
+  const set = ids ? new Set(ids) : null;
+  let n = 0;
+  (STATE.mutasiBank || []).forEach(m => { if ((!set || set.has(m.id)) && m.klas) { terapkanKlasifikasiMutasi(m, null); n++; } });
+  bersihkanEntriYatimMutasi();
+  return n;
+}
+function lupakanAturanMutasi() {
+  const n = Object.keys(STATE.mutasiBankAturan || {}).length;
+  STATE.mutasiBankAturan = {};
+  return n;
+}
+// Ringkasan per file PDF yg pernah diupload (untuk panel "File yang sudah diupload").
+function ringkasanFileMutasi() {
+  const peta = {};
+  (STATE.mutasiBank || []).forEach(m => {
+    const k = m.sumberFile || '';
+    const r = peta[k] || (peta[k] = { nama: k, n: 0, dari: null, sampai: null, keluarPnl: 0, rpPnl: 0 });
+    r.n++;
+    if (!r.dari || m.tanggal < r.dari) r.dari = m.tanggal;
+    if (!r.sampai || m.tanggal > r.sampai) r.sampai = m.tanggal;
+    const st = statusMutasi(m);
+    if (st && st.jenis !== 'abaikan') { r.keluarPnl++; r.rpPnl += Math.abs(m.jumlah); }
+  });
+  return Object.values(peta).sort((a, b) => String(a.dari).localeCompare(String(b.dari)));
+}
 // Gabung hasil parse ke STATE.mutasiBank; transaksi yg ID-nya sudah ada DILEWATI (klasifikasinya tidak disentuh) -> aman upload ulang / periode tumpang tindih.
 function gabungkanMutasiBaru(parsed, namaFile) {
   STATE.mutasiBank = STATE.mutasiBank || [];
@@ -10027,11 +10104,17 @@ function renderMutasiBank(container) {
     if (q && !normTeksMutasi([m.nama, m.akun, m.catatan, m.rincian].join(' ')).includes(q)) return false;
     return true;
   }).slice().sort((a, b) => String(a.tanggal).localeCompare(String(b.tanggal)) || String(a.jam || '').localeCompare(String(b.jam || '')) || (a.urut || 0) - (b.urut || 0));
+  // Centang yg sudah tidak tampil di hasil filter (atau transaksinya sudah dihapus) dibuang -- aksi massal hanya berlaku utk yg cocok filter.
+  const idDaftar = new Set(daftar.map(m => m.id));
+  mutasiTerpilih = new Set(Array.from(mutasiTerpilih).filter(id => idDaftar.has(id)));
   const totalHal = Math.max(1, Math.ceil(daftar.length / MUTASI_PER_HALAMAN));
   f.page = Math.min(Math.max(1, f.page), totalHal);
   const halaman = daftar.slice((f.page - 1) * MUTASI_PER_HALAMAN, f.page * MUTASI_PER_HALAMAN);
   const esc = escapeHtmlPL;
   const jumlahSemua = (STATE.mutasiBank || []).length;
+  const fileRingkas = ringkasanFileMutasi();
+  const jumlahAturan = Object.keys(STATE.mutasiBankAturan || {}).length;
+  const jumlahDiPnl = (STATE.mutasiBank || []).filter(m => { const st = statusMutasi(m); return st && st.jenis !== 'abaikan'; }).length;
 
   container.innerHTML = `
     <div class="panel">
@@ -10043,6 +10126,22 @@ function renderMutasiBank(container) {
     </div>
 
     ${!jumlahSemua ? '<div class="panel"><div class="empty-note">Belum ada mutasi. Upload PDF di atas untuk mulai.</div></div>' : `
+    <div class="panel" id="mbPanelFile">
+      <h2>File yang Sudah Diupload</h2>
+      <div class="desc">Salah upload / hasil klasifikasi bikin angka PNL tidak tepat? Hapus per file, atau <b>Reset klasifikasi</b> (transaksi tetap ada, tapi entrinya dicabut dari Biaya Operasional / Investasi &amp; Dividen &rarr; PNL kembali bersih). Saat ini ${jumlahDiPnl} transaksi mutasi ikut terhitung di PNL.</div>
+      <div style="overflow-x:auto;">
+      <table class="data compact" id="mbTabelFile">
+        <thead><tr><th>File</th><th class="num">Transaksi</th><th>Periode</th><th class="num">Terhitung di PNL</th><th></th></tr></thead>
+        <tbody>${fileRingkas.map((r, i) => `<tr><td style="font-size:12px;">${esc(r.nama || '(tanpa nama file)')}</td><td class="num">${r.n}</td><td style="font-size:11.5px; white-space:nowrap;">${esc(r.dari)} s/d ${esc(r.sampai)}</td><td class="num">${r.keluarPnl} &middot; ${fmtRp(r.rpPnl)}</td><td><button type="button" class="btn btn-ghost" data-mb-hapusfile="${i}" style="color:var(--err);">Hapus file ini</button></td></tr>`).join('')}</tbody>
+      </table>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+        <button type="button" class="btn btn-ghost" id="mbResetSemua" ${jumlahDiPnl || (STATE.mutasiBank || []).some(m => m.klas) ? '' : 'disabled'}>Reset semua klasifikasi</button>
+        <button type="button" class="btn btn-ghost" id="mbLupakanAturan" ${jumlahAturan ? '' : 'disabled'}>Lupakan aturan saran (${jumlahAturan})</button>
+        <button type="button" class="btn btn-ghost" id="mbHapusSemua" style="color:var(--err);">Hapus SEMUA mutasi (${jumlahSemua})</button>
+      </div>
+    </div>
+
     <div class="panel">
       <h2>Rekap</h2>
       <div class="grid2">
@@ -10098,6 +10197,9 @@ function renderMutasiBank(container) {
       <div id="mbBulkBar" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:8px 0;">
         <select id="mbBulkPilihan" style="max-width:320px;">${opsiKlasifikasiMutasiHtml('keluar', '')}</select>
         <button type="button" class="btn btn-ghost" id="mbBulkTerapkan">Terapkan ke terpilih (<span id="mbBulkN">${mutasiTerpilih.size}</span>)</button>
+        <button type="button" class="btn btn-ghost" id="mbBulkReset" title="Cabut klasifikasi (dan entri di PNL) transaksi terpilih; transaksi tetap ada">Reset klasifikasi terpilih</button>
+        <button type="button" class="btn btn-ghost" id="mbBulkHapus" style="color:var(--err);" title="Hapus transaksi terpilih beserta entri di PNL">Hapus terpilih</button>
+        <button type="button" class="btn btn-ghost" id="mbPilihFilter" title="Centang semua transaksi yang cocok filter (semua halaman)">Pilih semua hasil filter (${daftar.length})</button>
         <span class="desc">${daftar.length} transaksi cocok filter &middot; hal ${f.page}/${totalHal}</span>
       </div>
       <div style="overflow-x:auto;">
@@ -10219,10 +10321,48 @@ function renderMutasiBank(container) {
     btn.addEventListener('click', async () => {
       if (!confirm('Hapus transaksi ini dari daftar? Entri biaya/alokasi yang terkait juga ikut terhapus.')) return;
       mutasiTerpilih.delete(btn.dataset.mbHapus);
-      hapusMutasi(btn.dataset.mbHapus);
-      await saveState();
-      ulang();
+      await simpanLalu(() => hapusMutasi(btn.dataset.mbHapus), () => ({ type: 'ok', text: '1 transaksi dihapus (entri PNL terkait ikut dicabut).' }));
     });
+  });
+  // ---- Hapus / reset massal (semua mencabut entri tertaut di Biaya Operasional / Investasi & Dividen -> PNL ikut bersih) ----
+  document.getElementById('mbPilihFilter').addEventListener('click', () => {
+    daftar.forEach(m => mutasiTerpilih.add(m.id));
+    ulang();
+  });
+  document.getElementById('mbBulkReset').addEventListener('click', async () => {
+    if (!mutasiTerpilih.size) { showMsg(msg, 'err', 'Centang dulu transaksi yang mau direset.'); return; }
+    if (!confirm('Reset klasifikasi ' + mutasiTerpilih.size + ' transaksi terpilih? Entri biaya/alokasi terkait dicabut dari PNL; transaksi tetap ada.')) return;
+    const ids = Array.from(mutasiTerpilih); let n = 0;
+    await simpanLalu(() => { n = resetKlasifikasiMutasi(ids); mutasiTerpilih = new Set(); }, () => ({ type: 'ok', text: n + ' transaksi dikembalikan ke "Belum ditentukan" (PNL ikut diperbarui).' }));
+  });
+  document.getElementById('mbBulkHapus').addEventListener('click', async () => {
+    if (!mutasiTerpilih.size) { showMsg(msg, 'err', 'Centang dulu transaksi yang mau dihapus.'); return; }
+    if (!confirm('HAPUS ' + mutasiTerpilih.size + ' transaksi terpilih dari daftar? Entri biaya/alokasi terkait juga dihapus dari PNL. Tidak bisa dibatalkan (kecuali upload PDF lagi).')) return;
+    const ids = Array.from(mutasiTerpilih); let n = 0;
+    await simpanLalu(() => { n = hapusMutasiBanyak(ids); mutasiTerpilih = new Set(); }, () => ({ type: 'ok', text: n + ' transaksi dihapus (entri PNL terkait ikut dicabut).' }));
+  });
+  container.querySelectorAll('[data-mb-hapusfile]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const r = fileRingkas[Number(btn.dataset.mbHapusfile)]; if (!r) return;
+      if (!confirm('HAPUS semua ' + r.n + ' transaksi dari file "' + (r.nama || '(tanpa nama)') + '"? Entri biaya/alokasi terkait juga dihapus dari PNL. Tidak bisa dibatalkan (kecuali upload PDF lagi).')) return;
+      let n = 0;
+      await simpanLalu(() => { n = hapusMutasiPerFile(r.nama); }, () => ({ type: 'ok', text: n + ' transaksi dari file tersebut dihapus (PNL ikut diperbarui).' }));
+    });
+  });
+  document.getElementById('mbResetSemua').addEventListener('click', async () => {
+    if (!confirm('Reset SEMUA klasifikasi? Semua entri mutasi di Biaya Operasional / Investasi & Dividen dicabut dari PNL. Transaksi mutasi tetap ada dan bisa diklasifikasikan ulang.')) return;
+    let n = 0;
+    await simpanLalu(() => { n = resetKlasifikasiMutasi(); mutasiTerpilih = new Set(); }, () => ({ type: 'ok', text: n + ' klasifikasi direset (PNL kembali tanpa data mutasi).' }));
+  });
+  document.getElementById('mbLupakanAturan').addEventListener('click', async () => {
+    if (!confirm('Lupakan semua aturan saran yang diingat? Klasifikasi yang sudah ada tidak berubah.')) return;
+    let n = 0;
+    await simpanLalu(() => { n = lupakanAturanMutasi(); }, () => ({ type: 'ok', text: n + ' aturan saran dilupakan.' }));
+  });
+  document.getElementById('mbHapusSemua').addEventListener('click', async () => {
+    if (!confirm('HAPUS SEMUA ' + (STATE.mutasiBank || []).length + ' transaksi mutasi? Semua entri mutasi di Biaya Operasional / Investasi & Dividen juga dihapus dari PNL. Entri yang kamu input manual tidak disentuh.')) return;
+    let n = 0;
+    await simpanLalu(() => { n = hapusSemuaMutasi(); mutasiTerpilih = new Set(); }, () => ({ type: 'ok', text: n + ' transaksi dihapus; PNL kembali tanpa data mutasi.' }));
   });
 }
 
