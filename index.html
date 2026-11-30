@@ -6381,6 +6381,27 @@ function hitungTotalInvoice(items, ongkir, potongan) {
   return { subtotal, grandTotal };
 }
 
+// (2026-11-30) Setiawan: "ini kan saat cetak invoice DP aku sudah ada, lalu aku klik invoice pelunasan, kenapa jadi tulis ulang lagi?"
+// Invoice pelunasan SEBELUMNYA dibuka KOSONG (item harus diketik ulang) dan totalnya tidak mengurangi DP. Sekarang item, potongan,
+// diskon & ongkir DISALIN dari invoice DP (tetap bisa diubah/dihapus), dan DP yg sudah dibayar dikreditkan: sisa pelunasan = total - DP.
+// Ongkir: kalau DP menandai "ongkir menyusul", ongkir DP tersimpan 0 -> dibiarkan 0 utk diisi di pelunasan; selain itu ongkir DP ikut disalin
+// (sudah ada di total DP, dan DP yg dibayar dikreditkan di bawahnya).
+function isiDraftPelunasanDariDp(draft, srcDp) {
+  if (!draft || !srcDp) return draft;
+  draft.items = (srcDp.items || []).map(it => ({ ...it }));
+  draft.potongan = Number(srcDp.potongan) || 0;
+  draft.diskonId = srcDp.diskonId || '';
+  draft.ongkir = srcDp.ongkirMenyusul ? 0 : (Number(srcDp.ongkir) || 0);
+  draft.deskripsi = srcDp.deskripsi || '';
+  if (srcDp.customerId) draft.customerId = srcDp.customerId;
+  return draft;
+}
+// DP yg dikreditkan di pelunasan = DP yg sudah dibayar pada invoice DP terkait (snapshot saat pelunasan disimpan).
+function hitungKreditDpPelunasan(grandTotal, srcDp) {
+  const dp = (srcDp && srcDp.tipe === 'DP') ? (Number(srcDp.dpPaid) || 0) : 0;
+  return { dpDikreditkan: dp, sisaPelunasan: Math.max(0, (Number(grandTotal) || 0) - dp) };
+}
+
 function emptyInvoiceDraft() {
   const tanggal = new Date().toISOString().slice(0, 10);
   return { tipe: 'FULL', tanggal, nomor: suggestNomorInvoice(tanggal), customerId: '', deskripsi: '', items: [], ongkir: 0, potongan: 0, diskonId: '', dpPercent: 50, settlementOfInvoiceId: '', tanpaTtdCap: false, ongkirMenyusul: false };
@@ -6433,6 +6454,10 @@ function renderInvoiceDetailPanel(inv) {
       ${inv.tipe === 'DP' ? `
       <div class="kpi"><div class="kpi-label">DP Dibayar (${inv.dpPercent}%)</div><div class="kpi-value">${fmtRp(inv.dpPaid)}</div></div>
       <div class="kpi"><div class="kpi-label">Sisa Bayar</div><div class="kpi-value">${fmtRp(inv.sisaBayar)}</div></div>
+      ` : ''}
+      ${inv.tipe === 'SETTLEMENT' && inv.dpDikreditkan > 0 ? `
+      <div class="kpi"><div class="kpi-label">DP Sudah Dibayar</div><div class="kpi-value">${fmtRp(inv.dpDikreditkan)}</div></div>
+      <div class="kpi"><div class="kpi-label">Sisa Pelunasan</div><div class="kpi-value">${fmtRp(inv.sisaBayar)}</div></div>
       ` : ''}
       ${inv.tipe === 'SETTLEMENT' && inv.settlementOfInvoiceId ? (() => {
         const src = STATE.invoices.find(i => i.id === inv.settlementOfInvoiceId);
@@ -6518,6 +6543,10 @@ function renderInvoicePrintHtml(inv) {
   if (inv.tipe === 'DP') {
     baris.push(`<tr><td></td><td colspan="5" style="text-align:right;">DP / Uang Muka (${inv.dpPercent}%)</td><td class="num" style="font-size:15px;"><b>${fmtRp(inv.dpPaid)}</b></td></tr>`);
     baris.push(`<tr><td></td><td colspan="5" style="text-align:right;">Sisa Pembayaran</td><td class="num" style="font-size:15px;"><b>${fmtRp(inv.sisaBayar)}</b></td></tr>`);
+  }
+  if (inv.tipe === 'SETTLEMENT' && inv.dpDikreditkan > 0) {
+    baris.push(`<tr><td></td><td colspan="5" style="text-align:right;">DP / Uang Muka sudah dibayar${srcDp ? ' (' + srcDp.nomor + ')' : ''}</td><td class="num">(${fmtRp(inv.dpDikreditkan)})</td></tr>`);
+    baris.push(`<tr><td></td><td colspan="5" style="text-align:right;">Sisa Pelunasan</td><td class="num" style="font-size:15px;"><b>${fmtRp(inv.sisaBayar)}</b></td></tr>`);
   }
 
   return `
@@ -6651,6 +6680,7 @@ function renderInvoiceBuat(el, container) {
   const sisaBayar = d.tipe === 'DP' ? grandTotal - dpPaid : 0;
   const dpInvoicesOutstanding = STATE.invoices.filter(i => i.tipe === 'DP' && (i.sisaBayar||0) > 0 && i.id !== editingInvoiceId);
   const sumberDp = d.settlementOfInvoiceId ? STATE.invoices.find(i => i.id === d.settlementOfInvoiceId) : null;
+  const kreditPelunasan = (d.tipe === 'SETTLEMENT' && sumberDp) ? hitungKreditDpPelunasan(grandTotal, sumberDp) : null;
 
   el.innerHTML = `
     <div class="panel">
@@ -6688,7 +6718,7 @@ function renderInvoiceBuat(el, container) {
           <option value="">-- Tidak terkait DP manapun --</option>
           ${dpInvoicesOutstanding.map(i => `<option value="${i.id}" ${d.settlementOfInvoiceId===i.id?'selected':''}>${i.nomor} -- ${findCustName(i.customerId)||'-'} (sisa ${fmtRp(i.sisaBayar)})</option>`).join('')}
         </select>
-        ${sumberDp ? `<div class="desc">Sisa dari invoice DP <b>${sumberDp.nomor}</b>: <b>${fmtRp(sumberDp.sisaBayar)}</b>. Kalau ongkir belum termasuk di invoice DP itu, isi di field Ongkir di bawah.</div>` : ''}
+        ${sumberDp ? `<div class="desc">Sisa dari invoice DP <b>${sumberDp.nomor}</b>: <b>${fmtRp(sumberDp.sisaBayar)}</b>. Item, potongan &amp; ongkir sudah disalin dari invoice DP itu (boleh diubah/dihapus). Total invoice dikurangi DP yg sudah dibayar = sisa pelunasan. Kalau ongkir belum termasuk di invoice DP itu, isi di field Ongkir di bawah.</div>` : ''}
       </div>` : ''}
 
       <h3 style="margin:16px 0 8px;">Item Produk</h3>
@@ -6747,6 +6777,10 @@ function renderInvoiceBuat(el, container) {
         <div class="kpi"><div class="kpi-label">DP Dibayar</div><div class="kpi-value">${fmtRp(dpPaid)}</div></div>
         <div class="kpi"><div class="kpi-label">Sisa Bayar</div><div class="kpi-value">${fmtRp(sisaBayar)}</div></div>
         ` : ''}
+        ${kreditPelunasan ? `
+        <div class="kpi"><div class="kpi-label">DP Sudah Dibayar</div><div class="kpi-value">${fmtRp(kreditPelunasan.dpDikreditkan)}</div></div>
+        <div class="kpi"><div class="kpi-label">Sisa Pelunasan</div><div class="kpi-value">${fmtRp(kreditPelunasan.sisaPelunasan)}</div></div>
+        ` : ''}
       </div>
 
       <button type="button" class="btn btn-primary" id="btnSimpanInvoice" style="margin-top:12px;">${editingInvoiceId ? 'Simpan Perubahan' : 'Simpan Invoice'}</button>
@@ -6779,7 +6813,12 @@ function renderInvoiceBuat(el, container) {
     renderInvoiceBuat(el, container);
   });
   const settlementOfEl = document.getElementById('inv_settlementOf');
-  if (settlementOfEl) settlementOfEl.addEventListener('change', rerender);
+  if (settlementOfEl) settlementOfEl.addEventListener('change', () => {
+    syncInvoiceDraftFromDom();
+    const dpDipilih = invoiceDraft.settlementOfInvoiceId ? STATE.invoices.find(i => i.id === invoiceDraft.settlementOfInvoiceId) : null;
+    if (dpDipilih && !invoiceDraft.items.length) isiDraftPelunasanDariDp(invoiceDraft, dpDipilih); // draft masih kosong -> isi dari DP yg dipilih
+    renderInvoiceBuat(el, container);
+  });
   document.getElementById('btnGenNomor').addEventListener('click', () => {
     syncInvoiceDraftFromDom();
     invoiceDraft.nomor = suggestNomorInvoice(invoiceDraft.tanggal);
@@ -6834,7 +6873,7 @@ function renderInvoiceBuat(el, container) {
       nomor: dd.nomor.trim(), tanggal: dd.tanggal, tipe: dd.tipe, customerId: dd.customerId, deskripsi: dd.deskripsi,
       items: dd.items.map(it => ({ ...it })), ongkir: ongkirDisimpan, potongan: dd.potongan, diskonId: dd.diskonId || null,
       subtotal: totals.subtotal, grandTotal: totals.grandTotal, tanpaTtdCap: !!dd.tanpaTtdCap,
-      dpPercent: null, dpPaid: null, sisaBayar: null, ongkirMenyusul: false, settlementOfInvoiceId: null,
+      dpPercent: null, dpPaid: null, sisaBayar: null, ongkirMenyusul: false, settlementOfInvoiceId: null, dpDikreditkan: null,
     };
     if (dd.tipe === 'DP') {
       payload.dpPercent = dd.dpPercent;
@@ -6842,7 +6881,18 @@ function renderInvoiceBuat(el, container) {
       payload.sisaBayar = totals.grandTotal - payload.dpPaid;
       payload.ongkirMenyusul = !!dd.ongkirMenyusul;
     }
-    if (dd.tipe === 'SETTLEMENT') payload.settlementOfInvoiceId = dd.settlementOfInvoiceId || null;
+    if (dd.tipe === 'SETTLEMENT') {
+      payload.settlementOfInvoiceId = dd.settlementOfInvoiceId || null;
+      // Pelunasan lama (dibuat sebelum 2026-11-30, field dpDikreditkan belum ada) TIDAK diubah cetakannya saat diedit.
+      const lama = editingInvoiceId ? STATE.invoices.find(i => i.id === editingInvoiceId) : null;
+      const pelunasanLama = !!(lama && lama.dpDikreditkan === undefined);
+      const dpTerkait = payload.settlementOfInvoiceId ? STATE.invoices.find(i => i.id === payload.settlementOfInvoiceId) : null;
+      if (!pelunasanLama && dpTerkait && dpTerkait.tipe === 'DP') {
+        const kr = hitungKreditDpPelunasan(totals.grandTotal, dpTerkait);
+        payload.dpDikreditkan = kr.dpDikreditkan; payload.sisaBayar = kr.sisaPelunasan;
+      }
+      if (pelunasanLama) delete payload.dpDikreditkan;
+    }
     if (editingInvoiceId) {
       const existing = STATE.invoices.find(i => i.id === editingInvoiceId);
       Object.assign(existing, payload);
@@ -6943,6 +6993,7 @@ function renderInvoiceDaftar(el, container) {
       editingInvoiceId = null;
       const tanggal = new Date().toISOString().slice(0, 10);
       invoiceDraft = { tipe: 'SETTLEMENT', tanggal, nomor: suggestNomorInvoice(tanggal), customerId: srcInv.customerId, deskripsi: '', items: [], ongkir: 0, potongan: 0, diskonId: '', dpPercent: 50, settlementOfInvoiceId: srcInv.id, tanpaTtdCap: false, ongkirMenyusul: false };
+      isiDraftPelunasanDariDp(invoiceDraft, srcInv); // item/potongan/ongkir disalin dari DP -- tidak perlu diketik ulang
       invoiceFilter.tab = 'buat';
       renderInvoiceTab(container);
     });
@@ -7231,7 +7282,7 @@ function renderKwitansi(el, container) {
     const inv = STATE.invoices.find(i => i.id === e.target.value);
     if (inv) {
       kwitansiDraft.customerId = inv.customerId;
-      kwitansiDraft.jumlah = inv.tipe === 'DP' ? inv.dpPaid : inv.grandTotal;
+      kwitansiDraft.jumlah = inv.tipe === 'DP' ? inv.dpPaid : (inv.tipe === 'SETTLEMENT' && inv.dpDikreditkan > 0 ? inv.sisaBayar : inv.grandTotal); // pelunasan = sisa setelah DP dikreditkan
       kwitansiDraft.untukPembayaran = (inv.tipe === 'DP' ? 'DP ' : inv.tipe === 'SETTLEMENT' ? 'Pelunasan ' : '') + 'Invoice ' + inv.nomor;
     }
     renderKwitansi(el, container);
