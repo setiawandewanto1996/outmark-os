@@ -4,6 +4,16 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Outmark OS</title>
+<!-- PWA: bisa di-install di HP (Android Chrome: "Install aplikasi"; iPhone Safari: Bagikan > Tambahkan ke Layar Utama).
+     Sengaja TANPA service worker: file ini sering diganti revisi baru, jangan sampai versi lama tertahan di cache. -->
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0F766E">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Outmark OS">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" type="image/png" href="icon-192.png">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
@@ -70,6 +80,7 @@
     .mobile-topbar .wordmark span { color: var(--accent); }
     .hamburger-btn { background: none; border: none; color: var(--ink); font-size: 22px; cursor: pointer; padding: 2px 6px; line-height: 1; }
     .main-content { padding: 18px 14px 90px; max-width: none; }
+    .mobile-topbar { border-radius: 18px; margin-bottom: 14px; }
   }
   .platform-dot { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:6px; vertical-align:middle; }
   .platform-dot.shopee { background: var(--shopee); }
@@ -82,10 +93,11 @@
 
   .panel { background: var(--surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); border: 1px solid var(--glass-border); border-radius: 20px; padding: 22px; margin-bottom: 16px; box-shadow: 0 14px 34px rgba(17,24,39,.08), 0 2px 8px rgba(17,24,39,.04); }
   .panel h2 { font-family: 'Inter', sans-serif; font-weight: 800; font-size: 16.5px; margin: 0 0 6px; color: var(--ink); }
+  .panel .desc, .desc { overflow-wrap: anywhere; }
   .panel .desc { font-size: 13px; color: var(--ink-soft); margin-bottom: 16px; line-height: 1.5; }
 
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  @media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } }
+  @media (max-width: 640px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }
   .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
   label { font-family: 'Inter', sans-serif; font-size: 11.5px; font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase; color: var(--ink-soft); }
   input, select, textarea { font-family: 'Inter', sans-serif; font-size: 14px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 12px; background: rgba(255,255,255,.65); color: var(--ink); }
@@ -158,6 +170,18 @@
   .kpi-value { font-family: 'Inter', sans-serif; font-weight: 800; font-size: 22px; color: var(--ink); }
   .btn-subtab { font-family: 'Inter', sans-serif; font-size: 13px; font-weight: 500; background: none; border: none; padding: 8px 14px; cursor: pointer; color: var(--ink-soft); border-bottom: 2px solid transparent; margin-bottom: -1px; }
   .btn-subtab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  /* HP (2026-12-02, revisi-67): Setiawan -- "tampilan di handphone masih berantakan". Penyebab (diukur di Chromium lebar 360px): (1) kolom 1fr pada .grid2 tidak mau
+     lebih sempit dari isi terlebarnya (input + tombol dalam satu baris) -> form 358px di kartu 332px; (2) deretan sub-menu (Buat Invoice ... Kwitansi) tidak bisa digeser
+     -> halaman melebar & terlihat bergeser. Perbaikan murni tampilan (CSS), tidak menyentuh data/logika. */
+  .field, .grid2 > * { min-width: 0; }
+  input, select, textarea { max-width: 100%; }
+  input:not([type="checkbox"]):not([type="radio"]) { min-width: 0; }
+  @media (max-width: 900px) {
+    div:has(> .btn-subtab):not([style*="flex-wrap"]) { overflow-x: auto; overflow-y: hidden; padding-bottom: 1px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+    div:has(> .btn-subtab):not([style*="flex-wrap"])::-webkit-scrollbar { display: none; }
+    .panel:has(> table.data) { overflow-x: auto; }
+    .btn-subtab { white-space: nowrap; flex: 0 0 auto; }
+  }
   .row-drilldown:hover td { background: var(--paper); }
   .tools-collapse { border: 1px solid var(--glass-border); border-radius: 20px; margin-bottom: 20px; background: var(--surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); overflow: hidden; box-shadow: 0 14px 34px rgba(17,24,39,.08), 0 2px 8px rgba(17,24,39,.04); }
   .tools-collapse > summary { list-style: none; cursor: pointer; padding: 16px 22px; display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14.5px; color: var(--ink); }
@@ -254,6 +278,21 @@
   .list-row-num { flex: 0 0 108px; text-align: right; font-size: 13.5px; }
   .list-row-small { flex: 0 0 86px; text-align: right; font-size: 12.5px; color: var(--ink-soft); }
   @media (max-width: 760px) { .list-row-toko, .list-row-small { display: none; } .list-row-num { flex: 0 0 92px; } }
+  /* HP (revisi-67): daftar Database Penjualan -- 3 kolom angka + kolom order tidak muat di 332px (angka menimpa nomor order, NETT PROFIT terpotong).
+     Di HP tiap baris jadi 2 baris: (panah + order/produk) lalu 3 angka berjejer dgn label kecil dari atribut data-l. Judul kolom disembunyikan. */
+  /* HP: nomor invoice/nama produk di daftar jangan dipotong "..." (info penting hilang) -> boleh turun baris; angka di tabel jangan terpecah ("Rp" / "0" di 2 baris). */
+  @media (max-width: 640px) {
+    .list-row-title { white-space: normal; overflow-wrap: anywhere; }
+    table.data td.num, table.data th.num { white-space: nowrap; }
+    .list-card:not(.list-card-db) .list-row-num { flex: 0 0 auto !important; min-width: 0; }
+  }
+  @media (max-width: 640px) {
+    .list-card-db .list-head { display: none; }
+    .list-card-db .list-row { flex-wrap: wrap; row-gap: 8px; align-items: flex-start; }
+    .list-card-db .list-row-main { flex: 1 1 calc(100% - 32px); max-width: none; }
+    .list-card-db .list-row-num { flex: 1 1 0; min-width: 0; text-align: left; align-items: flex-start !important; }
+    .list-card-db .list-row-num::before { content: attr(data-l); display: block; font-size: 10px; font-weight: 600; letter-spacing: .03em; text-transform: uppercase; color: var(--ink-soft); }
+  }
   .list-detail { padding: 18px 20px 22px 44px; background: var(--paper); border-top: 1px solid var(--line-soft); display: flex; gap: 28px; flex-wrap: wrap; }
   .breakdown-bar { display: flex; height: 26px; border-radius: 9px; overflow: hidden; margin-bottom: 12px; background: var(--paper); }
   .breakdown-legend-row { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; padding: 6px 0; }
@@ -6061,7 +6100,7 @@ function renderDatabase(container) {
       <div class="desc">Total (sesuai filter): Pendapatan <b>${fmtRp(totalPendapatanFiltered)}</b> &middot; Gross Profit <b>${fmtRp(totalGrossProfitFiltered)}</b> (${totalGrossPctFiltered!=null?totalGrossPctFiltered.toFixed(1)+'%':'-'}) &middot; Nett Profit <b>${fmtRp(totalNettProfitFiltered)}</b> (${totalNettPctFiltered!=null?totalNettPctFiltered.toFixed(1)+'%':'-'})</div>
     </div>
 
-    <div class="list-card">
+    <div class="list-card list-card-db">
       <div class="list-head">
         <span style="width:14px; flex:none;"></span>
         <span class="list-row-main">ORDER / PRODUK</span>
@@ -6084,9 +6123,9 @@ function renderDatabase(container) {
             <span class="list-row-sub">${r.orderId||'-'}${customerAssigned ? ` &middot; ${customerAssigned.nama}` : ''}</span>
           </div>
           <span class="list-row-toko">${platformDot(r.sumber)}${r.sumber||'-'}</span>
-          <span class="list-row-num tnum">${r.pendapatan!=null?fmtRpCompact(r.pendapatan):'-'}</span>
-          <span class="list-row-num tnum" style="font-weight:600;">${fmtRpCompact(hp.grossProfit)}</span>
-          <span class="list-row-num" style="display:flex; flex-direction:column; align-items:flex-end; line-height:1.25;">
+          <span class="list-row-num tnum" data-l="Pendapatan">${r.pendapatan!=null?fmtRpCompact(r.pendapatan):'-'}</span>
+          <span class="list-row-num tnum" data-l="Gross" style="font-weight:600;">${fmtRpCompact(hp.grossProfit)}</span>
+          <span class="list-row-num" data-l="Nett" style="display:flex; flex-direction:column; align-items:flex-end; line-height:1.25;">
             <span class="tnum" style="font-weight:600; color:${hp.nettProfit>=0?'var(--ok)':'var(--err)'};">${fmtRpCompact(hp.nettProfit)}</span>
             <span style="font-size:10.5px; font-weight:400; color:${hp.nettProfit>=0?'var(--ok)':'var(--err)'}; opacity:.8;">${hp.nettProfitPct!=null?hp.nettProfitPct.toFixed(1)+'%':'-'}</span>
           </span>
