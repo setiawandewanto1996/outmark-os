@@ -1115,6 +1115,7 @@ function parsePreOrderListRovee(text) {
     sizeRaw: (cells[idx.size] || '').trim(),
     qtyRaw: (cells[idx.qty] || '').trim(),
     noPesanan: (cells[idx.noPesanan] || '').trim(),
+    ket: idx.ket != null ? (cells[idx.ket] || '').trim() : '',
     status: (cells[idx.status] || '').trim(),
     warehouse: (cells[idx.warehouse] || '').trim(),
   })).filter(r => r.no);
@@ -1165,7 +1166,13 @@ function ledakkanBarisPreOrder(row) {
     // Hasil item dapat field tambahan `artikelOverride` -- dipakai resolvePreOrderListItem utk cari produk YG
     // BENAR per-item (bukan selalu row.artikel, yg utk baris kombo begini isinya "RVT, ROV" & tidak cocok
     // prefix produk manapun kalau dipakai apa adanya).
-    const artikelKomboSet = (row.artikel || '').includes(',') ? row.artikel.split(',').map(s => s.trim().toUpperCase()) : null;
+    // (2026-12-02) Setiawan: peringatan 'Warna "ROV Pink"', 'Warna "RVT Grey"', 'Kode ARTIKEL "ROV, RVT"', 'Warna "Black, Maroon"' utk order
+    // 29-30 Nov. Data asli: baris QTY kini berawalan kode ARTIKEL dgn SPASI (bukan hanya koma): "ROV Pink, L/XL: 1",
+    // "RVT Black, L/XL: 1" (kombo >1 produk, ARTIKEL "ROV, RVT") dan "ROV Black XXL: 1" (tanpa koma). Kode lama hanya mengenali
+    // "RVT, Pink XXL" (koma tepat sesudah artikel & hanya utk ARTIKEL berkoma) -> "ROV Pink" dianggap NAMA WARNA, dan baris tanpa
+    // koma dibuang sehingga jatuh ke 1 item fallback ber-ARTIKEL gabungan. Sekarang: kalau token PERTAMA = salah satu kode di kolom
+    // ARTIKEL baris ini (1 kode ATAU kombo), token itu jadi artikelOverride, sisanya dipisah "WARNA, SIZE" (koma) atau "WARNA SIZE".
+    const artikelSet = (row.artikel || '').split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
     const sizeBarisNorm = (row.sizeRaw || '').trim();
     qtyRaw.split('\n').forEach(line => {
       const trimmed = line.trim();
@@ -1174,15 +1181,13 @@ function ledakkanBarisPreOrder(row) {
       if (!mQty) return;
       const [, sebelumTitikDua, qtyStr] = mQty;
       const qty = Number(qtyStr);
-      const idxKoma = sebelumTitikDua.indexOf(',');
-      if (artikelKomboSet && idxKoma !== -1) {
-        const kandidatArtikel = sebelumTitikDua.slice(0, idxKoma).trim().toUpperCase();
-        if (artikelKomboSet.includes(kandidatArtikel)) {
-          const sisanya = sebelumTitikDua.slice(idxKoma + 1).trim();
-          const pisah = pisahWarnaDanSizeTeksPreOrder(sisanya, sizeBarisNorm);
-          items.push({ warnaRaw: pisah.warna, sizeRaw: pisah.size, qty, artikelOverride: kandidatArtikel });
-          return;
-        }
+      const mArt = sebelumTitikDua.match(/^([A-Za-z0-9]+)\s*[, ]\s*(.+)$/);
+      if (mArt && artikelSet.includes(mArt[1].toUpperCase())) {
+        const sisanya = mArt[2].trim();
+        const mKoma = sisanya.match(/^(.+?)\s*,\s*(.+)$/);
+        const pisah = mKoma ? { warna: mKoma[1].trim(), size: mKoma[2].trim() } : pisahWarnaDanSizeTeksPreOrder(sisanya, sizeBarisNorm);
+        items.push({ warnaRaw: pisah.warna, sizeRaw: pisah.size, qty, artikelOverride: mArt[1].toUpperCase() });
+        return;
       }
       // format kombo biasa (1 produk, "WARNA, SIZE : qty")
       const m2 = sebelumTitikDua.match(/^(.+?)\s*,\s*(.+)$/);
@@ -1230,7 +1235,14 @@ function resolvePreOrderListItem(row, item, warningsSet) {
   // pernah bisa diurutkan tanggal sama sekali utk baris2 hasil impor Pre-Order List).
   const tglOrderBarisIni = excelSerialToISO(row.tglOrder);
 
-  const sumberAsli = cariSkuAsliDariPesananRovee(row.noPesanan, produk.prefix);
+  // (2026-12-02) Setiawan: keterangan "Tukar dari Green ke Black S/M" -- "di kolomnya sudah disesuaikan": kolom WARNA & SIZE sheet sudah berisi
+  // barang HASIL TUKAR, sedangkan data pesanan resmi (upload) masih mencatat barang yang AWAL dipesan (SKU Green). Kalau SKU resmi itu
+  // dipakai, qty PO tercatat di SKU yg salah (poBySku didahulukan di hitungRekomendasiProduksi). Jadi utk baris ber-KET "tukar":
+  // PERCAYA kolom sheet (warna+size -> SKU dibangun dari Kode Warna), SKU resmi tidak dipakai; TANGGAL tetap dari data resmi.
+  const adaTukar = /\btukar\b/i.test(String(row.ket || ''));
+  let sumberAsli = cariSkuAsliDariPesananRovee(row.noPesanan, produk.prefix);
+  const tglResmiAsli = sumberAsli ? sumberAsli.tanggalPesan : null;
+  if (sumberAsli && adaTukar) sumberAsli = null;
   if (sumberAsli) {
     // (2026-11-22 round 20 lanjutan) FIX NYATA -- Setiawan: "kenapa ada black dan hitam" (screenshot Prioritas
     // PO/Ringkasan yg di-PO, ROVEE TANPA HIJAB: "HITAM" DAN "Black" sama2 muncul, tidak tergabung, padahal
@@ -1248,7 +1260,7 @@ function resolvePreOrderListItem(row, item, warningsSet) {
     // sumberAsli.warna apa adanya (drpd warna kosong sama sekali). sumberAsli.sku (SKU presisi hasil
     // cross-match) TETAP dipakai spt sebelumnya -- cuma sumber teks WARNA-nya yg diperbaiki prioritasnya.
     const warnaDariDropdownSheet = cariKodeWarnaByNama(item.warnaRaw) ? warnaKanonis(item.warnaRaw) : null;
-    return { produkNama: produk.nama, warna: warnaDariDropdownSheet || sumberAsli.warna || item.warnaRaw, ukuranLabel: item.sizeRaw.replace(/\s+/g, ''), sku: sumberAsli.sku, qty: item.qty, tanggalPesan: sumberAsli.tanggalPesan || tglOrderBarisIni, sumber: 'data pesanan' };
+    return { produkNama: produk.nama, warna: warnaDariDropdownSheet || sumberAsli.warna || item.warnaRaw, ukuranLabel: item.sizeRaw.replace(/\s+/g, ''), sku: sumberAsli.sku, qty: item.qty, tanggalPesan: sumberAsli.tanggalPesan || tglOrderBarisIni, tanggalSheet: tglOrderBarisIni, sumberTanggal: sumberAsli.tanggalPesan ? 'resmi' : 'sheet', sumber: 'data pesanan' };
   }
 
   // Fallback: bangun SKU dari singkatan WARNA + SIZE sheet PO ini sendiri (dicocokkan ke Kode Warna + alias,
@@ -1279,7 +1291,7 @@ function resolvePreOrderListItem(row, item, warningsSet) {
   const kodeUkuran = vm.ukuran ? cariKodeUkuranBySize(vm.ukuran) : (vm.kodeCustom || null);
   const sku = bangunSkuProduksi(produk.prefix, kodeWarna, kodeUkuran);
   if (!sku) { warningsSet.add(`SKU utk warna "${item.warnaRaw}"/ukuran "${item.sizeRaw}" (order ${row.noPesanan || row.no}) tidak bisa dibangun lengkap.`); return null; }
-  return { produkNama: produk.nama, warna: item.warnaRaw, ukuranLabel: vm.ukuran || ukuranNorm, sku, qty: item.qty, tanggalPesan: tglOrderBarisIni, sumber: 'singkatan sheet PO' };
+  return { produkNama: produk.nama, warna: item.warnaRaw, ukuranLabel: vm.ukuran || ukuranNorm, sku, qty: item.qty, tanggalPesan: tglResmiAsli || tglOrderBarisIni, tanggalSheet: tglOrderBarisIni, sumberTanggal: tglResmiAsli ? 'resmi' : 'sheet', tukar: adaTukar || undefined, sumber: 'singkatan sheet PO' };
 }
 
 // (2026-11-29) BATAS KIRIM PO -- Setiawan: "PO estimasinya 14 hari paling mentok, jadi di tanggal paling mentok yang mana agar
@@ -1320,13 +1332,30 @@ function teksJenisPerWarna(items) {
   (items || []).forEach(x => { (perWarna[x.warna] = perWarna[x.warna] || []).push(x); });
   return Object.keys(perWarna).sort().map(w => `${w}: ` + perWarna[w].slice().sort((a, b) => idxUkuranTampil(a.ukuran) - idxUkuranTampil(b.ukuran) || (a.ukuran < b.ukuran ? -1 : 1)).map(x => `${x.ukuran} ${x.qty}`).join(', ')).join(' \u00b7 ');
 }
+// Satu baris resi di rincian "lihat resi": tanggal RESMI vs pembanding TGL ORDER sheet (2026-12-02).
+function htmlResiPembandingTanggal(info) {
+  const e = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const ddmm = (iso) => (iso && /^\d{4}-\d{2}-\d{2}/.test(iso)) ? iso.slice(8, 10) + '/' + iso.slice(5, 7) : '';
+  if (!info) return '';
+  const tgl = ddmm(info.tanggalSheet);
+  const labelTukar = info.tukar ? ' <span style="color:#6d28d9; font-weight:700;">&harr; tukar (warna/size sesuai kolom sheet)</span>' : '';
+  if (info.sumberTanggal === 'sheet') return `${e(info.resi)} <span style="color:var(--ink-soft);">(tanggal dari sheet${tgl ? ' ' + tgl : ''}; resi belum ada di data pesanan)</span>${labelTukar}`;
+  if (info.beda) return `${e(info.resi)} <span style="color:#b45309; font-weight:700;">&ne; TGL ORDER sheet ${tgl}</span>${labelTukar}`;
+  return `${e(info.resi)}${tgl ? ` <span style="color:var(--ink-soft);">&check; sheet ${tgl}</span>` : ''}${labelTukar}`;
+}
 function rekapBatasKirimPO(detail, sekarang) {
   const grup = {};
   (detail || []).forEach(d => {
     if (!d.belumSelesai) return;
     const tk = d.tanggalPesan && tglKeUtcMs(String(d.tanggalPesan).slice(0, 10)) != null ? String(d.tanggalPesan).slice(0, 10) : '';
-    if (!grup[tk]) grup[tk] = { tanggalPesan: tk, resiSet: new Set(), pcs: 0, jenisMap: {} };
-    grup[tk].resiSet.add(String(d.noPesanan || '').trim() || ('baris-' + d.no));
+    if (!grup[tk]) grup[tk] = { tanggalPesan: tk, resiSet: new Set(), pcs: 0, jenisMap: {}, resiInfo: {} };
+    const kunciResi = String(d.noPesanan || '').trim() || ('baris-' + d.no);
+    grup[tk].resiSet.add(kunciResi);
+    // (2026-12-02) tanggal RESMI (data pesanan yg diupload) = acuan batas kirim; TGL ORDER di sheet = PEMBANDING. Disimpan per resi.
+    if (!grup[tk].resiInfo[kunciResi]) {
+      const ts = d.tanggalSheet ? String(d.tanggalSheet).slice(0, 10) : '';
+      grup[tk].resiInfo[kunciResi] = { resi: kunciResi, tanggalSheet: ts, sumberTanggal: d.sumberTanggal || '', tukar: !!d.tukar, beda: !!(ts && tk && d.sumberTanggal === 'resmi' && ts !== tk) };
+    }
     grup[tk].pcs += Number(d.qty) || 0;
     const jn = jenisItemPO(d);
     if (jn) { const m = grup[tk].jenisMap; if (!m[jn.kunci]) m[jn.kunci] = { produkNama: jn.produkNama, produkTampil: jn.produkTampil, warna: jn.warna, ukuran: jn.ukuran, qty: 0 }; m[jn.kunci].qty += Number(d.qty) || 0; }
@@ -1335,7 +1364,7 @@ function rekapBatasKirimPO(detail, sekarang) {
     const g = grup[tk];
     const batas = tk ? batasKirimPO(tk) : null;
     const sisaHari = batas ? sisaHariBatasKirim(batas, sekarang) : null;
-    return { tanggalPesan: tk, batas, sisaHari, status: statusSisaBatasKirim(sisaHari), resi: g.resiSet.size, pcs: g.pcs, daftarResi: Array.from(g.resiSet).sort(), jenis: Object.values(g.jenisMap) };
+    return { tanggalPesan: tk, batas, sisaHari, status: statusSisaBatasKirim(sisaHari), resi: g.resiSet.size, pcs: g.pcs, daftarResi: Array.from(g.resiSet).sort(), resiDetail: Object.values(g.resiInfo).sort((x, y) => x.resi < y.resi ? -1 : (x.resi > y.resi ? 1 : 0)), jumlahBeda: Object.values(g.resiInfo).filter(x => x.beda).length, jenis: Object.values(g.jenisMap) };
   });
 }
 // (2026-11-29) FILTER "SAMPAI TANGGAL" -- Setiawan: "jika bisa dipilih misal aku ingin sampai tanggal berapa dulu". Berlaku utk tampilan
@@ -7377,6 +7406,23 @@ function syncKwitansiDraftFromDom() {
   if (get('kwt_untuk')) d.untukPembayaran = get('kwt_untuk').value;
 }
 
+// (2026-12-02) Kwitansi DP & kwitansi pelunasan TERPISAH (satu per pembayaran) -- keputusan Setiawan. Teks "Untuk pembayaran" otomatis:
+// DP -> "DP Invoice X"; Pelunasan yg sudah mengkreditkan DP -> "Pelunasan Invoice Y (setelah DP Invoice X)"; selain itu "Invoice Z".
+function teksUntukPembayaranKwitansi(inv) {
+  if (!inv) return '';
+  if (inv.tipe === 'DP') return 'DP Invoice ' + inv.nomor;
+  if (inv.tipe === 'SETTLEMENT') {
+    const dp = inv.settlementOfInvoiceId ? (STATE.invoices || []).find(i => i.id === inv.settlementOfInvoiceId) : null;
+    return 'Pelunasan Invoice ' + inv.nomor + (dp && inv.dpDikreditkan > 0 ? ' (setelah DP Invoice ' + dp.nomor + ')' : '');
+  }
+  return 'Invoice ' + inv.nomor;
+}
+// Nomor invoice di akhir baris "Untuk pembayaran" hanya ditambahkan kalau teksnya BELUM memuat nomor itu (sebelumnya tercetak dobel).
+function teksUntukPembayaranCetak(k, inv) {
+  const teks = String(k.untukPembayaran || '').trim();
+  if (!teks) return inv ? inv.nomor : '-';
+  return teks + (inv && !teks.toUpperCase().includes(String(inv.nomor).toUpperCase()) ? ' (' + inv.nomor + ')' : '');
+}
 function renderKwitansiPrintHtml(k) {
   const cust = STATE.customers.find(c => c.id === k.customerId);
   const inv = k.invoiceId ? STATE.invoices.find(i => i.id === k.invoiceId) : null;
@@ -7390,7 +7436,7 @@ function renderKwitansiPrintHtml(k) {
           <tr><td style="width:170px;">Telah terima dari</td><td>: ${cust ? cust.nama : '-'}</td></tr>
           <tr><td>Uang sebesar</td><td>: <b>${fmtRp(k.jumlah)}</b></td></tr>
           <tr><td>Terbilang</td><td>: <i>${terbilangRupiah(k.jumlah)}</i></td></tr>
-          <tr><td>Untuk pembayaran</td><td>: ${k.untukPembayaran || '-'}${inv ? ' (' + inv.nomor + ')' : ''}</td></tr>
+          <tr><td>Untuk pembayaran</td><td>: ${teksUntukPembayaranCetak(k, inv)}</td></tr>
           <tr><td>Tanggal</td><td>: ${fmtTanggalPanjang(k.tanggal)}</td></tr>
         </table>
         <div class="print-keep-block" style="display:flex; justify-content:space-between; align-items:flex-start; font-size:12px; margin-top:28px;">
@@ -7488,7 +7534,7 @@ function renderKwitansi(el, container) {
     if (inv) {
       kwitansiDraft.customerId = inv.customerId;
       kwitansiDraft.jumlah = inv.tipe === 'DP' ? inv.dpPaid : (inv.tipe === 'SETTLEMENT' && inv.dpDikreditkan > 0 ? inv.sisaBayar : inv.grandTotal); // pelunasan = sisa setelah DP dikreditkan
-      kwitansiDraft.untukPembayaran = (inv.tipe === 'DP' ? 'DP ' : inv.tipe === 'SETTLEMENT' ? 'Pelunasan ' : '') + 'Invoice ' + inv.nomor;
+      kwitansiDraft.untukPembayaran = teksUntukPembayaranKwitansi(inv);
     }
     renderKwitansi(el, container);
   });
@@ -13243,7 +13289,7 @@ function htmlProduksiWip() {
             <span style="font-size:12px;">Direncanakan <b>${w.qty} pcs</b>, yang <b>sudah jadi</b>:</span>
             <input type="number" min="1" step="1" value="${Math.max(1, Math.floor(w.qty / 2))}" data-sebagian-qty="${w.id}" style="width:80px; margin:0 6px;">
             <span style="font-size:12px;">pcs</span>
-            <button type="button" class="btn btn-primary" data-sebagian-simpan="${w.id}" style="padding:4px 12px; font-size:12px; margin-left:8px;">Simpan</button>
+            <button type="button" class="btn btn-primary" data-sebagian-simpan="${w.id}" data-qty-render="${w.qty}" style="padding:4px 12px; font-size:12px; margin-left:8px;">Simpan</button>
             <button type="button" class="btn btn-ghost" data-sebagian-batal="${w.id}" style="padding:4px 12px; font-size:12px;">Batal</button>
             <div style="font-size:11px; color:var(--ink-soft); margin-top:4px;">Kurang dari ${w.qty}: sisanya tetap tercatat sedang dijahit. Sama dengan ${w.qty}: selesai penuh. Lebih dari ${w.qty}: entri ini selesai dan jumlah sebenarnya (termasuk kelebihannya) dicatat di Riwayat.</div>
           </td></tr>`; }).join('')}
@@ -13361,14 +13407,22 @@ function attachListenersProduksiWip(container) {
     const inp = container.querySelector(`[data-sebagian-qty="${id}"]`);
     const w = STATE.produksiWip.find(x => x.id === id);
     const msg = document.getElementById('wipAksiMsg');
+    // (2026-12-02) PENGAMAN TOMBOL BASI: isian ini dibuat saat qty WIP = data-qty-render. Kalau qty sudah berubah (mis. Simpan
+    // sudah diklik sekali & Drive masih menyimpan), klik ini TIDAK boleh dieksekusi -- kalau tidak, "jadi 5" dihitung dua kali
+    // dan sisa yang masih dijahit ikut tertutup/hilang (laporan Setiawan: "dari 10 jadi 5, 5 lagi masih dijahit, jangan hilang").
+    if (w && btn.dataset.qtyRender != null && Number(btn.dataset.qtyRender) !== Number(w.qty)) {
+      if (msg) showMsg(msg, 'err', `Jumlah WIP ini sudah berubah (sekarang ${w.qty} pcs), klik ditolak supaya tidak dihitung dua kali. Klik "Jumlah Jadi" lagi kalau mau mengisi ulang.`);
+      return;
+    }
     const r = selesaiSebagianWip(id, inp ? inp.value : '');
     if (!r.ok) { if (msg) showMsg(msg, 'err', r.error); return; }
     const label = w ? `${w.produkNama} ${w.warna} ${w.ukuran}` : 'WIP';
     const teks = r.lebih ? `${label}: ${r.selesai} pcs ditandai selesai (lebih ${r.lebih} pcs dari rencana), entri WIP ditutup.` : (r.penuh ? `${label}: seluruh ${r.selesai} pcs ditandai selesai.` : `${label}: ${r.selesai} pcs ditandai selesai, sisa ${r.sisa} pcs masih dijahit.`);
-    if (msg) showMsg(msg, 'info', 'Menyimpan ke Google Drive...');
-    let pesan = { type: 'ok', text: teks };
-    try { await saveState(); } catch (e) { pesan = { type: 'err', text: 'Gagal simpan: ' + e.message }; }
+    // Gambar ulang SEKARANG (sebelum menunggu Drive) supaya layar langsung menunjukkan sisa yang benar, bukan qty lama.
     renderProduksi(container);
+    const m1 = document.getElementById('wipAksiMsg'); if (m1) showMsg(m1, 'info', `${teks} Menyimpan ke Google Drive...`);
+    let pesan = { type: 'ok', text: teks };
+    try { await saveState(); } catch (e) { pesan = { type: 'err', text: `Gagal simpan: ${e.message}. ${teks} (sudah tampil di layar, tapi BELUM tersimpan ke Drive -- jangan tutup halaman, coba simpan lagi)` }; }
     const m2 = document.getElementById('wipAksiMsg'); if (m2) showMsg(m2, pesan.type, pesan.text);
   }));
   container.querySelectorAll('[data-kembalikan-wip]').forEach(btn => btn.addEventListener('click', async () => {
@@ -13438,11 +13492,12 @@ function htmlBatasKirimPO(rekap, jenisNet) {
             <td>${r.batas ? htmlChipSisaBatasKirim(r.sisaHari) : '-'}</td>
             <td class="num"><b>${r.resi}</b></td>
             <td class="num">${r.pcs}</td>
-            <td style="font-size:11px;"><details><summary style="cursor:pointer;">lihat ${r.resi} resi</summary>${(r.jenis || []).length ? '<div style="margin:2px 0; color:var(--ink-soft);"><b>Jenis:</b> ' + esc(r.jenis.map(x => x.produkTampil + ' ' + x.warna + ' ' + x.ukuran + ' ' + x.qty).join('; ')) + '</div>' : ''}${r.daftarResi.map(esc).join('<br>')}</details></td>
+            <td style="font-size:11px;"><details><summary style="cursor:pointer;">lihat ${r.resi} resi${r.jumlahBeda ? ` <span style="color:#b45309; font-weight:700;">(${r.jumlahBeda} beda tgl sheet)</span>` : ''}</summary>${(r.jenis || []).length ? '<div style="margin:2px 0; color:var(--ink-soft);"><b>Jenis:</b> ' + esc(r.jenis.map(x => x.produkTampil + ' ' + x.warna + ' ' + x.ukuran + ' ' + x.qty).join('; ')) + '</div>' : ''}${(r.resiDetail || []).map(htmlResiPembandingTanggal).join('<br>')}</details></td>
           </tr>`).join('')}
           <tr style="font-weight:700; border-top:2px solid var(--line);"><td colspan="3">TOTAL</td><td class="num">${totalResi}</td><td class="num">${data.reduce((t, r) => t + r.pcs, 0)}</td><td></td></tr>
         </tbody>
       </table>
+      <div style="margin-top:6px; font-size:11.5px; color:var(--ink-soft);">Tgl Pesan = tanggal <b>resmi</b> dari data pesanan yang diupload (acuan batas kirim). Pembanding: kolom TGL ORDER di sheet &mdash; klik &quot;lihat resi&quot; untuk melihat per resi; tanda <span style="color:#b45309; font-weight:700;">&ne;</span> = tanggal sheet beda dari resmi${data.reduce((t, r) => t + (r.jumlahBeda || 0), 0) ? ` (<b>${data.reduce((t, r) => t + (r.jumlahBeda || 0), 0)} resi</b> berbeda di tampilan ini)` : ''}.</div>
       <div style="margin-top:8px; font-size:12px; color:var(--ink-soft);">Teks siap kirim (format WA):</div>
       <textarea id="teksBatasKirimPO" rows="${Math.min(8, data.length + 1)}" readonly style="margin-top:4px; width:100%; max-width:560px; display:block;">${esc(teksWaBatasKirimPO(data))}</textarea>
       <button type="button" class="btn btn-ghost" id="btnSalinBatasKirimPO" style="margin-top:6px;">Salin Teks</button>
