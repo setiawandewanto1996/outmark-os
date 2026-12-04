@@ -2147,7 +2147,13 @@ const SHOPEE_CATMAP = {
   // py selisih PERSIS Rp2.000 (pendapatan + biaya yg sudah dikenal - "Total Penghasilan"), dan nilai kolom ini
   // di tiap order itu PERSIS -Rp2.000 -- pola identik Kategori H/Growth Xtra, kolom biaya baru dari Shopee yg
   // belum dipetakan, bikin Gross/Nett Profit tampil lebih besar dari sebenarnya utk order yg kena biaya ini.
-  biaya_layanan: ['Biaya Proses Pesanan','Biaya Gratis Ongkir XTRA - Ukuran Biasa (Kategori F)','Biaya Gratis Ongkir XTRA - Ukuran Biasa (Kategori H)','Biaya Layanan Promo XTRA','Biaya Layanan Shopee Live XTRA','Promo Gratis Ongkir dari Penjual'],
+  // 'Layanan Produk Pre-Order' & 'Biaya Layanan Promo XTRA (Promo XTRA+ Free Trial)' ditambah 2026-12-04 (laporan Setiawan: "2 kolom
+  // biaya tidak dikenali" di preview import, file Income UOUT 22 Nov-4 Des) -- dikonfirmasi lewat rekonsiliasi LANGSUNG ke file asli
+  // (331 order; pendapatan + semua biaya yg sudah dikenal dibandingkan ke "Total Penghasilan"): dari 52 order yg selisih, 49 selisihnya
+  // PERSIS sama dgn dua kolom ini (48 order 'Layanan Produk Pre-Order', total -Rp241.211, tiap order 1,3%-3% dari harga produk; 1 order
+  // 'Promo XTRA+ Free Trial' -Rp16.155 = 4,5% dari Rp359.000, tarif yg sama dgn 'Biaya Layanan Promo XTRA' biasa). Keduanya biaya Shopee
+  // yg nyata dipotong dari penghasilan -> kategori biaya layanan (paralel TikTok 'Biaya layanan pre-order' di TIKTOK_CATMAP).
+  biaya_layanan: ['Biaya Proses Pesanan','Biaya Gratis Ongkir XTRA - Ukuran Biasa (Kategori F)','Biaya Gratis Ongkir XTRA - Ukuran Biasa (Kategori H)','Biaya Layanan Promo XTRA','Biaya Layanan Promo XTRA (Promo XTRA+ Free Trial)','Biaya Layanan Shopee Live XTRA','Promo Gratis Ongkir dari Penjual','Layanan Produk Pre-Order'],
   biaya_pembayaran: ['Biaya Pembayaran','Biaya Transaksi'],
   komisi_afiliasi: ['Biaya Komisi AMS'], // AMS = Affiliate Marketing Solutions
   komisi_dinamis: [],
