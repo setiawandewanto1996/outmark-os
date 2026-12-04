@@ -10670,6 +10670,11 @@ function opsiKlasifikasiMutasiHtml(arah, valueTerpilih) {
   h += `<option value="abaikan"${sel('abaikan')}>Abaikan (bukan biaya / sudah terhitung)</option>`;
   return h;
 }
+// Urutan tampilan daftar Mutasi Bank: TERBARU di atas, terlama di bawah (tanggal, lalu jam, lalu urutan di file -- `urut` 0 = transaksi
+// paling lama di file, jadi yg urut-nya lebih besar = lebih baru). Hanya mengubah TAMPILAN; data di STATE & hitungan PNL tidak tersentuh.
+function bandingkanMutasiTerbaruDulu(a, b) {
+  return String(b.tanggal).localeCompare(String(a.tanggal)) || String(b.jam || '').localeCompare(String(a.jam || '')) || (b.urut || 0) - (a.urut || 0);
+}
 function renderMutasiBank(container) {
   const f = mutasiFilter;
   if (f.preset !== 'custom' && f.preset !== 'semua') Object.assign(f, pnlDateRangeFromPreset(f.preset));
@@ -10683,7 +10688,7 @@ function renderMutasiBank(container) {
     if (f.arah && m.arah !== f.arah) return false;
     if (q && !normTeksMutasi([m.nama, m.akun, m.catatan, m.rincian].join(' ')).includes(q)) return false;
     return true;
-  }).slice().sort((a, b) => String(a.tanggal).localeCompare(String(b.tanggal)) || String(a.jam || '').localeCompare(String(b.jam || '')) || (a.urut || 0) - (b.urut || 0));
+  }).slice().sort(bandingkanMutasiTerbaruDulu);
   // Centang yg sudah tidak tampil di hasil filter (atau transaksinya sudah dihapus) dibuang -- aksi massal hanya berlaku utk yg cocok filter.
   const idDaftar = new Set(daftar.map(m => m.id));
   mutasiTerpilih = new Set(Array.from(mutasiTerpilih).filter(id => idDaftar.has(id)));
