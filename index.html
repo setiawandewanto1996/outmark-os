@@ -1095,6 +1095,19 @@ function bangunPetaWarnaBarisDariGridData(rowData, noColIdx) {
   return peta;
 }
 
+// Kolom nomor urut ("NO") pada sheet Pre-Order List. Biasanya headernya tulisan "NO", TAPI header itu bisa berubah/rusak di sheet
+// (Setiawan 2026-12-05: sel A1 berisi "\u0192" -- ikon fungsi -- bukan "NO" -> semua baris dianggap kosong, "Tidak ada baris order yg
+// terbaca" padahal ~598 order ada). Jadi: pakai kolom ber-header "NO" kalau ada; kalau tidak ada, pakai KOLOM PERTAMA selama header-nya
+// bukan nama kolom lain yg dikenal (mis. "TGL ORDER") -- konsisten dgn parser yg memang mengenali baris order dari sel PERTAMA berisi
+// angka bulat. Mengembalikan -1 kalau kolom pertama itu jelas kolom lain (sheet tanpa kolom nomor urut).
+function kolomNoDariHeader(headerTeks) {
+  const h = (headerTeks || []).map(c => String(c == null ? '' : c).trim().toUpperCase());
+  const i = h.indexOf('NO');
+  if (i !== -1) return i;
+  if (!h.length) return -1;
+  return /TGL|USSERNAME|USERNAME|PESANAN|ARTIKEL|WARNA|SIZE|QTY|TOTAL|LOGISTIK|KET|STATUS|WAREHOUSE/.test(h[0]) ? -1 : 0;
+}
+
 // Parse teks yg ditempel dari Google Sheets (tab-separated). Baris header dicari via kolom "NO. PESANAN"
 // (bukan asumsi posisi baris tetap, supaya tahan kalau ada baris judul "Pre-Order List" di atas header asli).
 // Kolom QTY/WARNA kadang py newline tertanam (order 1 baris berisi >1 item warna beda, mis. "MB, XXL: 1\nBM,
@@ -1126,6 +1139,8 @@ function parsePreOrderListRovee(text) {
     else if (key === 'STATUS') idx.status = i;
     else if (key === 'WAREHOUSE') idx.warehouse = i;
   });
+  if (idx.no == null) { const kNo = kolomNoDariHeader(headerCells); if (kNo !== -1) idx.no = kNo; }
+  if (idx.no == null) return { rows: [], warnings: ['Kolom nomor urut (NO) tidak ditemukan -- kolom pertama sheet harus berisi nomor urut order (1, 2, 3, ...). Header kolom pertama saat ini: "' + (headerCells[0] || '(kosong)') + '".'] };
 
   const rawRows = [];
   let current = null;
@@ -3124,8 +3139,9 @@ async function fetchDanProsesWarnaBarisPreOrderList() {
   const rowData = (((((data.sheets || [])[0] || {}).data || [])[0] || {}).rowData) || [];
   // Kolom "NO" dicari dari baris HEADER (bukan hardcode kolom A) -- jaga2 kalau urutan kolom sheet berubah.
   const headerCells = (rowData[0] && rowData[0].values) || [];
-  const noColIdx = headerCells.findIndex(c => String((c && c.formattedValue) || '').trim().toUpperCase() === 'NO');
-  if (noColIdx === -1) throw new Error('Kolom "NO" tidak ketemu di baris header utk baca warna sel.');
+  // (revisi-70) sama dgn parser: header "NO" kalau ada, kalau tidak pakai kolom pertama (header bisa rusak jadi "\u0192").
+  const noColIdx = kolomNoDariHeader(headerCells.map(c => (c && c.formattedValue) || ''));
+  if (noColIdx === -1) throw new Error('Kolom nomor urut (NO) tidak ketemu di baris header utk baca warna sel.');
   return bangunPetaWarnaBarisDariGridData(rowData, noColIdx);
 }
 
