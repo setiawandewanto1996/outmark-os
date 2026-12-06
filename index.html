@@ -518,6 +518,7 @@ let STATE = {
                                      // baris sudah ditandai MERAH itu override berarti BATAL. Cuma terisi dari jalur live Google Sheets
                                      // (tempel teks manual TIDAK bawa info warna sel sama sekali, hitungRekapPreOrderList aman kalau
                                      // peta ini kosong -- dianggap tidak ada baris batal, perilaku lama tidak berubah).
+  poHariMaksKirim: 14,              // (revisi-71, 2026-12-06) estimasi PO maks. berapa HARI dari tanggal pesan (hari pesan = hari ke-1) -- dipakai batasKirimPO; bisa diubah user di panel "Batas Kirim PO" (Setiawan: "jika tidak 14 hari aku ingin bisa rubah jadi 12 hari"). Hanya MEMBACA/menampilkan, tidak menyentuh kontrak/payout/stok.
   produksiOverrideQty: {},          // override manual qty per produk+ukuran di kartu "Order Produksi" (kunci "PRODUK||UKURAN", lihat
                                      // hitungKartuProduksi) -- kalau ada, SELALU menang drpd angka rekomendasi sistem & tersimpan
                                      // permanen (2026-11-22, Setiawan: "aku bisa rubah dan sesuaikan...tidak hanya berdasarkan
@@ -1355,11 +1356,18 @@ function resolvePreOrderListItem(row, item, warningsSet) {
 // "Resi" = 1 NO. PESANAN (1 order walau berisi beberapa item/warna). Dihitung HANYA utk yg masih perlu diproduksi/dikirim
 // (WAREHOUSE kosong & STATUS "Diproses", baris merah/BATAL tidak ikut) -- definisi yg sama dgn total PO. Hanya MEMBACA data
 // (tidak menyentuh kontrak/payout/stok).
-const HARI_MAKS_PO_KIRIM = 14;
+const HARI_MAKS_PO_KIRIM = 14; // DEFAULT. Angka yg dipakai sungguhan = hariMaksPoKirim() (bisa diatur user, STATE.poHariMaksKirim).
+const HARI_MAKS_PO_KIRIM_MIN = 1, HARI_MAKS_PO_KIRIM_MAX = 60;
+// (revisi-71) Estimasi maks. hari PO yg SEDANG DIPAKAI: pengaturan user kalau valid (bilangan bulat 1..60), selain itu default 14
+// (data lama tanpa field ini / nilai rusak tidak boleh merusak perhitungan batas kirim).
+function hariMaksPoKirim() {
+  const n = (typeof STATE !== 'undefined' && STATE) ? Number(STATE.poHariMaksKirim) : NaN;
+  return Number.isInteger(n) && n >= HARI_MAKS_PO_KIRIM_MIN && n <= HARI_MAKS_PO_KIRIM_MAX ? n : HARI_MAKS_PO_KIRIM;
+}
 function tglKeUtcMs(tk) { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(tk == null ? '' : tk)); return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : null; }
 function batasKirimPO(tanggalPesan) {
   const ms = tglKeUtcMs(tanggalPesan);
-  return ms == null ? null : new Date(ms + (HARI_MAKS_PO_KIRIM - 1) * 86400000).toISOString().slice(0, 10);
+  return ms == null ? null : new Date(ms + (hariMaksPoKirim() - 1) * 86400000).toISOString().slice(0, 10);
 }
 function sisaHariBatasKirim(batas, sekarang) {
   const b = tglKeUtcMs(batas);
@@ -2777,7 +2785,7 @@ async function loadState(fileIdOverride) {
   const DEFAULT_STATE = { capitalPartners: [], stores: [], products: [], contracts: [], colorCodeMap: {}, colorCodeAlias: {}, pembagiPctManual: {}, orderDb: [], pendingOrderSku: {}, payouts: [], vendorPayouts: [], adsMingguan: [], biayaOperasional: [], penjualanLuar: [], mutasiBank: [], mutasiBankAturan: {}, opexKategori: OPEX_KATEGORI.slice(), alokasiProfit: [], alokasiKategori: ALOKASI_KATEGORI.slice(), saldoDiluarKontrak: {}, rolloverLog: [], customers: [], biayaRetur: [], karyawan: [], slipGaji: [], slipGajiSettings: { namaPerusahaan: 'UJUSO', alamatBaris: ['Jl. Permana Timur Blok D7 No. 28', 'Kel. Citeureup, Kec. Cimahi Utara', 'Kota Cimahi'], logoDataUri: DEFAULT_LOGO_UJUSO_DATA_URI, emailKontak: 'setiawandewanto@gmail.com' }, invoiceProducts: [], invoices: [], diskon: [], kwitansi: [],
     produksiWip: [], produksiWipRiwayat: [], produksiPO: [], produksiStockMapping: { groups: {}, variants: {}, rowProduk: {} }, produksiStockRaw: [],
     produksiStockFetchedAt: null, produksiSheetFileId: null, produksiSettings: { targetMinggu: 4, windowMinggu: 8, kapasitasMingguan: 0, bobotProduk: {}, koreksiStokHabis: true },
-    preOrderListRaw: [], preOrderListFetchedAt: null, preOrderListSyncedAt: null, preOrderListSheetFileId: null, preOrderListWarnaBaris: {}, produksiOverrideQty: {} };
+    preOrderListRaw: [], preOrderListFetchedAt: null, preOrderListSyncedAt: null, preOrderListSheetFileId: null, preOrderListWarnaBaris: {}, produksiOverrideQty: {}, poHariMaksKirim: 14 };
   STATE = Object.assign({}, DEFAULT_STATE, loaded);
   // (2026-11-22 round 20 lanjutan lagi lagi) migrasi housekeeping OTOMATIS, lihat migrasiOtomatisAliasMaroon --
   // gagal simpan di sini TIDAK menghalangi load (migrasi akan dicoba lagi otomatis next load, idempotent).
@@ -13542,8 +13550,8 @@ function htmlBatasKirimPO(rekap, jenisNet) {
       </div>`;
   return `
     <div id="panelBatasKirimPO" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--line);">
-      <div style="font-weight:700;">Batas Kirim PO (estimasi maks. ${HARI_MAKS_PO_KIRIM} hari)</div>
-      <div class="desc" style="margin-top:2px;">Dihitung dari <b>tanggal pesan</b>: hari pesan = hari ke-1, jadi batas terakhir kirim = tanggal pesan + ${HARI_MAKS_PO_KIRIM - 1} hari. Hanya resi yg masih perlu diproduksi/dikirim (WAREHOUSE kosong &amp; STATUS "Diproses"). 1 resi = 1 NO. PESANAN.</div>
+      <div style="font-weight:700; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">Batas Kirim PO (estimasi maks. <input type="number" id="poHariMaksInput" min="${HARI_MAKS_PO_KIRIM_MIN}" max="${HARI_MAKS_PO_KIRIM_MAX}" step="1" value="${hariMaksPoKirim()}" inputmode="numeric" aria-label="Estimasi maksimal PO dalam hari" style="width:68px; margin:0; padding:3px 8px; font-weight:700;"> hari)${hariMaksPoKirim() !== HARI_MAKS_PO_KIRIM ? ` <button type="button" class="btn btn-ghost" id="btnPoHariMaksDefault" style="padding:2px 8px; font-size:11px;">Kembalikan ke ${HARI_MAKS_PO_KIRIM}</button>` : ''} <span id="poHariMaksMsg" style="font-size:11.5px; font-weight:400;"></span></div>
+      <div class="desc" style="margin-top:2px;">Dihitung dari <b>tanggal pesan</b>: hari pesan = hari ke-1, jadi batas terakhir kirim = tanggal pesan + ${hariMaksPoKirim() - 1} hari. Angka hari di judul bisa kamu ubah sendiri (mis. 12) -- otomatis tersimpan. Hanya resi yg masih perlu diproduksi/dikirim (WAREHOUSE kosong &amp; STATUS "Diproses"). 1 resi = 1 NO. PESANAN.</div>
       ${bar}
       ${htmlJenisBatasKirimPO(jenisNet, sampai, dari)}
       ${resiTelat ? `<div style="margin-top:6px; padding:6px 12px; border-radius:8px; background:rgba(220,38,38,.08); color:#991b1b; font-size:12.5px;">&#9888; <b>${resiTelat} resi sudah lewat / jatuh tempo hari ini</b> -- kirim duluan.</div>` : ''}
@@ -13894,6 +13902,26 @@ function attachListenersProduksiPO(container) {
     if (v === 'semua') { poFilterSampaiBatas = ''; poFilterDariBatas = ''; } else { const d = new Date(); d.setDate(d.getDate() + Number(v)); poFilterSampaiBatas = tglLokalIso(d); poFilterDariBatas = ''; }
     renderProduksi(container);
   }));
+  // (revisi-71) Ubah estimasi maks. hari PO: simpan ke STATE.poHariMaksKirim (Drive), lalu tampilan dihitung ulang.
+  const simpanHariMaksPo = async (nilai) => {
+    const n = Number(nilai);
+    const msg = document.getElementById('poHariMaksMsg');
+    if (!Number.isInteger(n) || n < HARI_MAKS_PO_KIRIM_MIN || n > HARI_MAKS_PO_KIRIM_MAX) {
+      if (msg) { msg.style.color = 'var(--err)'; msg.textContent = `Isi bilangan bulat ${HARI_MAKS_PO_KIRIM_MIN}-${HARI_MAKS_PO_KIRIM_MAX}.`; }
+      const inp = document.getElementById('poHariMaksInput'); if (inp) inp.value = hariMaksPoKirim();
+      return;
+    }
+    if (n === hariMaksPoKirim() && STATE.poHariMaksKirim === n) return;
+    const lama = STATE.poHariMaksKirim;
+    STATE.poHariMaksKirim = n;
+    try { await saveState(); } catch (e) { STATE.poHariMaksKirim = lama; renderProduksi(container); const m2 = document.getElementById('poHariMaksMsg'); if (m2) { m2.style.color = 'var(--err)'; m2.textContent = 'Gagal simpan: ' + e.message; } return; }
+    renderProduksi(container);
+    const m3 = document.getElementById('poHariMaksMsg'); if (m3) { m3.style.color = 'var(--ok, #15803d)'; m3.textContent = `Tersimpan: estimasi ${n} hari (batas = tanggal pesan + ${n - 1}).`; }
+  };
+  const inpHariMaks = document.getElementById('poHariMaksInput');
+  if (inpHariMaks) inpHariMaks.addEventListener('change', () => simpanHariMaksPo(inpHariMaks.value));
+  const btnHariMaksDefault = document.getElementById('btnPoHariMaksDefault');
+  if (btnHariMaksDefault) btnHariMaksDefault.addEventListener('click', () => simpanHariMaksPo(HARI_MAKS_PO_KIRIM));
   const inpDariTgl = document.getElementById('poDariTanggal');
   if (inpDariTgl) inpDariTgl.addEventListener('change', () => { poFilterDariBatas = inpDariTgl.value || ''; renderProduksi(container); });
   const btnBatchLanjut = document.getElementById('btnPoBatchBerikutnya');
