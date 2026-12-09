@@ -6617,7 +6617,15 @@ function renderDokumenLetterheadHtml(labelNomor, nomor) {
 // produk + Biaya Kirim + Diskon (persis spt contoh asli -- baris ringkasan Sub Total/Total Invoice/DP/Sisa
 // TIDAK diberi nomor). Baris "Sub Total" di contoh asli = subtotal barang + ongkir (SEBELUM dikurangi
 // diskon) -- ini murni tampilan cetak, TIDAK mengubah inv.subtotal/inv.grandTotal yg tersimpan di STATE.
-function renderInvoicePrintHtml(inv) {
+// (revisi-72, 2026-12-09) Setiawan: "ada tulisan lunasnya" + "bisa ada tombol pilihannya" -> tombol "Cetak LUNAS" di daftar invoice: sama persis dgn
+// cetakan biasa + stempel LUNAS hijau (hanya teks+garis tepi, tanpa warna latar, supaya tetap tercetak walau "Grafis latar belakang" mati).
+// Hanya utk invoice Full / Pelunasan (invoice DP belum lunas, jadi tidak ditawari). Murni TAMPILAN CETAK: tidak mengubah data invoice/PNL/kontrak.
+function bisaCetakLunas(inv) { return !!inv && (inv.tipe === 'FULL' || inv.tipe === 'SETTLEMENT'); }
+function htmlStempelLunas() {
+  return `<div class="stempel-lunas" style="align-self:center; transform:rotate(-12deg); border:4px solid #15803d; color:#15803d; border-radius:10px; padding:4px 22px; font-size:30px; font-weight:800; letter-spacing:5px; -webkit-print-color-adjust:exact; print-color-adjust:exact;">LUNAS</div>`;
+}
+function renderInvoicePrintHtml(inv, opsi) {
+  const tampilLunas = !!(opsi && opsi.lunas) && bisaCetakLunas(inv);
   const cust = STATE.customers.find(c => c.id === inv.customerId);
   const judulUtama = inv.tipe === 'DP' ? 'INVOICE DP' : inv.tipe === 'SETTLEMENT' ? 'INVOICE PELUNASAN' : 'INVOICE';
   const subJudul = inv.tipe === 'DP' ? 'DOWN PAYMENT / UANG MUKA' : inv.tipe === 'SETTLEMENT' ? 'SETTLEMENT / PELUNASAN' : '';
@@ -6685,6 +6693,7 @@ function renderInvoicePrintHtml(inv) {
             Pembayaran dapat dilakukan melalui transfer:<br>
             <b>BANK BSI SYARIAH</b><br>7321305916<br>PT OUTMARK INDUSTRI
           </div>
+          ${tampilLunas ? htmlStempelLunas() : ''}
           ${inv.tanpaTtdCap ? '' : `
           <div style="text-align:center;">
             Mengetahui,<br>
@@ -7195,6 +7204,7 @@ function renderInvoiceDaftar(el, container) {
               <div style="margin-top:10px;">
                 <button class="btn btn-ghost" data-edit-invoice="${inv.id}" style="padding:4px 10px; font-size:11px;">Edit</button>
                 <button class="btn btn-ghost" data-print-invoice="${inv.id}" style="padding:4px 10px; font-size:11px; margin-left:6px;">Cetak / PDF</button>
+                ${bisaCetakLunas(inv) ? `<button class="btn btn-ghost" data-print-invoice-lunas="${inv.id}" title="Cetak invoice yang sama dengan stempel LUNAS" style="padding:4px 10px; font-size:11px; margin-left:6px; color:#15803d; border-color:#15803d;">Cetak LUNAS</button>` : ''}
                 ${inv.tipe==='DP' && (inv.sisaBayar||0) > 0 ? `<button class="btn btn-ghost" data-buat-pelunasan="${inv.id}" style="padding:4px 10px; font-size:11px; margin-left:6px;">Buat Invoice Pelunasan</button>` : ''}
                 ${htmlTombolCatatPl(inv)}
               </div>
@@ -7308,6 +7318,16 @@ function renderInvoiceDaftar(el, container) {
       if (!inv) return;
       const printArea = document.getElementById('invoicePrintArea');
       printArea.innerHTML = renderInvoicePrintHtml(inv);
+      if (typeof window.print === 'function') window.print();
+    });
+  });
+  el.querySelectorAll('[data-print-invoice-lunas]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const inv = STATE.invoices.find(i => i.id === btn.dataset.printInvoiceLunas);
+      if (!inv || !bisaCetakLunas(inv)) return;
+      const printArea = document.getElementById('invoicePrintArea');
+      printArea.innerHTML = renderInvoicePrintHtml(inv, { lunas: true });
       if (typeof window.print === 'function') window.print();
     });
   });
@@ -7461,7 +7481,7 @@ function suggestNomorKwitansi(tanggalStr) {
 
 function emptyKwitansiDraft() {
   const tanggal = new Date().toISOString().slice(0, 10);
-  return { tanggal, nomor: suggestNomorKwitansi(tanggal), invoiceId: '', customerId: '', jumlah: 0, untukPembayaran: '' };
+  return { tanggal, nomor: suggestNomorKwitansi(tanggal), invoiceId: '', customerId: '', jumlah: 0, untukPembayaran: '', dariNama: '' };
 }
 function syncKwitansiDraftFromDom() {
   const d = kwitansiDraft;
@@ -7473,6 +7493,7 @@ function syncKwitansiDraftFromDom() {
   if (get('kwt_customer')) d.customerId = get('kwt_customer').value;
   if (get('kwt_jumlah')) d.jumlah = Number(get('kwt_jumlah').value) || 0;
   if (get('kwt_untuk')) d.untukPembayaran = get('kwt_untuk').value;
+  if (get('kwt_dari')) d.dariNama = get('kwt_dari').value;
 }
 
 // (2026-12-02) Kwitansi DP & kwitansi pelunasan TERPISAH (satu per pembayaran) -- keputusan Setiawan. Teks "Untuk pembayaran" otomatis:
@@ -7492,6 +7513,12 @@ function teksUntukPembayaranCetak(k, inv) {
   if (!teks) return inv ? inv.nomor : '-';
   return teks + (inv && !teks.toUpperCase().includes(String(inv.nomor).toUpperCase()) ? ' (' + inv.nomor + ')' : '');
 }
+// (revisi-72) Setiawan: "tulisan telah terima ini namanya bisa disesuaikan, karena kadang yang bayar dan yang pesan beda nama".
+// Kalau kwitansi punya nama pembayar (k.dariNama) -> itu yg tercetak di "Telah terima dari"; kosong -> nama pelanggan seperti biasa.
+function namaPembayarKwitansi(k, cust) {
+  const khusus = String((k && k.dariNama) || '').trim();
+  return khusus ? escapeHtmlPL(khusus) : (cust ? cust.nama : '-');
+}
 function renderKwitansiPrintHtml(k) {
   const cust = STATE.customers.find(c => c.id === k.customerId);
   const inv = k.invoiceId ? STATE.invoices.find(i => i.id === k.invoiceId) : null;
@@ -7502,7 +7529,7 @@ function renderKwitansiPrintHtml(k) {
           <div style="font-size:19px; font-weight:800; letter-spacing:2px;">KWITANSI</div>
         </div>
         <table class="noborder kwt-info-table" style="margin-bottom:30px;">
-          <tr><td style="width:170px;">Telah terima dari</td><td>: ${cust ? cust.nama : '-'}</td></tr>
+          <tr><td style="width:170px;">Telah terima dari</td><td>: ${namaPembayarKwitansi(k, cust)}</td></tr>
           <tr><td>Uang sebesar</td><td>: <b>${fmtRp(k.jumlah)}</b></td></tr>
           <tr><td>Terbilang</td><td>: <i>${terbilangRupiah(k.jumlah)}</i></td></tr>
           <tr><td>Untuk pembayaran</td><td>: ${teksUntukPembayaranCetak(k, inv)}</td></tr>
@@ -7562,6 +7589,9 @@ function renderKwitansi(el, container) {
         </div>
         <div class="field"><label>Jumlah (Rp)</label><input type="number" id="kwt_jumlah" min="0" value="${d.jumlah}"></div>
       </div>
+      <div class="field"><label>Telah Terima Dari (nama pembayar)</label><input type="text" id="kwt_dari" value="${(d.dariNama||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;')}" placeholder="kosongkan = pakai nama pelanggan di atas">
+        <div class="desc" style="margin-top:4px;">Isi kalau yang membayar beda dengan yang memesan (mis. dibayar oleh keluarga / kantor). Kosong = nama pelanggan.</div>
+      </div>
       <div class="field"><label>Untuk Pembayaran</label><input type="text" id="kwt_untuk" value="${(d.untukPembayaran||'').replace(/"/g,'&quot;')}" placeholder="mis. Pelunasan invoice Wilson Windbreaker"></div>
       ${d.jumlah ? `<div class="desc">Terbilang: <i>${terbilangRupiah(d.jumlah)}</i></div>` : ''}
       <button type="button" class="btn btn-primary" id="btnSimpanKwitansi" style="margin-top:12px;">${editingKwitansiId ? 'Simpan Perubahan' : 'Simpan Kwitansi'}</button>
@@ -7577,7 +7607,7 @@ function renderKwitansi(el, container) {
         <div class="list-row">
           <div class="list-row-main" style="flex:1 1 220px; max-width:none;">
             <span class="list-row-title">${k.nomor}</span>
-            <span class="list-row-sub" style="font-family:inherit;">${fmtTanggal(k.tanggal)} &middot; ${findCustName(k.customerId)||'-'}</span>
+            <span class="list-row-sub" style="font-family:inherit;">${fmtTanggal(k.tanggal)} &middot; ${findCustName(k.customerId)||'-'}${String(k.dariNama||'').trim() ? ' &middot; dibayar oleh ' + escapeHtmlPL(String(k.dariNama).trim()) : ''}</span>
           </div>
           <span class="list-row-num" style="flex:0 0 140px;">${fmtRp(k.jumlah)}</span>
           <button class="btn btn-ghost" data-edit-kwt="${k.id}" style="padding:4px 10px; font-size:11px;">Edit</button>
@@ -7591,6 +7621,7 @@ function renderKwitansi(el, container) {
   document.getElementById('kwt_nomor').addEventListener('change', () => syncKwitansiDraftFromDom());
   document.getElementById('kwt_customer').addEventListener('change', () => syncKwitansiDraftFromDom());
   document.getElementById('kwt_untuk').addEventListener('change', () => syncKwitansiDraftFromDom());
+  document.getElementById('kwt_dari').addEventListener('change', () => syncKwitansiDraftFromDom());
   document.getElementById('kwt_jumlah').addEventListener('change', () => { syncKwitansiDraftFromDom(); renderKwitansi(el, container); });
   document.getElementById('btnGenNomorKwt').addEventListener('click', () => {
     syncKwitansiDraftFromDom();
@@ -7615,7 +7646,7 @@ function renderKwitansi(el, container) {
     if (!dd.nomor.trim()) { showMsg(msg, 'err', 'Nomor kwitansi wajib diisi.'); return; }
     if (!dd.customerId) { showMsg(msg, 'err', 'Pelanggan wajib dipilih.'); return; }
     if (!dd.jumlah || dd.jumlah <= 0) { showMsg(msg, 'err', 'Jumlah harus lebih dari 0.'); return; }
-    const payload = { nomor: dd.nomor.trim(), tanggal: dd.tanggal, invoiceId: dd.invoiceId || null, customerId: dd.customerId, jumlah: dd.jumlah, untukPembayaran: dd.untukPembayaran };
+    const payload = { nomor: dd.nomor.trim(), tanggal: dd.tanggal, invoiceId: dd.invoiceId || null, customerId: dd.customerId, jumlah: dd.jumlah, untukPembayaran: dd.untukPembayaran, dariNama: String(dd.dariNama || '').trim() };
     if (editingKwitansiId) {
       const existing = STATE.kwitansi.find(k => k.id === editingKwitansiId);
       Object.assign(existing, payload);
@@ -7638,7 +7669,7 @@ function renderKwitansi(el, container) {
       const k = STATE.kwitansi.find(x => x.id === btn.dataset.editKwt);
       if (!k) return;
       editingKwitansiId = k.id;
-      kwitansiDraft = { tanggal: k.tanggal, nomor: k.nomor, invoiceId: k.invoiceId || '', customerId: k.customerId, jumlah: k.jumlah, untukPembayaran: k.untukPembayaran || '' };
+      kwitansiDraft = { tanggal: k.tanggal, nomor: k.nomor, invoiceId: k.invoiceId || '', customerId: k.customerId, jumlah: k.jumlah, untukPembayaran: k.untukPembayaran || '', dariNama: k.dariNama || '' };
       renderKwitansi(el, container);
     });
   });
