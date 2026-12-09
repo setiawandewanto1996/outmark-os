@@ -1281,7 +1281,13 @@ function resolvePreOrderListItem(row, item, warningsSet) {
   // manapun kalau dipakai apa adanya, itu penyebab warning "Kode ARTIKEL tidak cocok" sebelum fix ini).
   const artikelEfektif = item.artikelOverride || row.artikel;
   const produk = STATE.products.find(pr => pr.prefix === artikelEfektif);
-  if (!produk) { warningsSet.add(`Kode ARTIKEL "${artikelEfektif}" (order ${row.noPesanan || row.no}) tidak cocok dgn prefix produk manapun yg terdaftar.`); return null; }
+  if (!produk) {
+    // (revisi-73) ARTIKEL KOSONG = kolom ARTIKEL (dropdown ROV/RVT) di sheet belum diisi utk order ini -- pesan lama
+    // `Kode ARTIKEL "" ... tidak cocok` membingungkan (Setiawan: "ini maksudnya apa?"). Perilaku tetap: item dilewati.
+    if (!String(artikelEfektif || '').trim()) warningsSet.add(`Kolom ARTIKEL (ROV/RVT) masih KOSONG di sheet utk order ${row.noPesanan || row.no} -- order ini BELUM dihitung. Isi dulu ARTIKEL-nya di sheet, lalu klik "Ambil Ulang Data".`);
+    else warningsSet.add(`Kode ARTIKEL "${artikelEfektif}" (order ${row.noPesanan || row.no}) tidak cocok dgn prefix produk manapun yg terdaftar.`);
+    return null;
+  }
 
   // (2026-11-22 round 18, Setiawan: "padahal ada tanggal dan nomor pesanannya jelas kenapa bisa tidak ketemu")
   // kolom "TGL ORDER" sudah ada persis di baris sheet PO ini sendiri (row.tglOrder) -- dipakai sbg fallback
