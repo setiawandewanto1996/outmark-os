@@ -4352,6 +4352,60 @@ function computeOmzetEstimasiBelumCair(dari, sampai) {
   return { total, qty, nBaris };
 }
 
+// (revisi-76, 2026-12-11) Setiawan: "berapa modal (uang) produk yg statusnya belum cair / masih proses pengiriman, yg gagal & batal jangan
+// dihitung -- utk hitung aset". MODAL = harga konveksi per pcs (Data Master, lookupHargaKonveksiBySku) x qty -- BUKAN modal kontrak
+// investor. Populasi = STATE.pendingOrderSku (order dari "Update Daftar Pesanan" yg belum ketemu pasangan cair di Income) dikurangi:
+// (a) yg sudah ada di orderDb (data nyangkut/basi), (b) retur/pengembalian (kolom 'Status Pembatalan/ Pengembalian' terisi),
+// (c) status mengandung batal/dibatalkan/gagal (order batal biasanya sudah dibuang saat upload). Snapshot saat ini, TIDAK terikat filter tanggal.
+// Baris tanpa harga konveksi TIDAK dikira nol diam2 -- dihitung terpisah (tanpaHarga) supaya totalnya tidak kelihatan lebih kecil tanpa sadar.
+function htmlPanelModalBelumCair(m) {
+  const baris = (obj) => Object.entries(obj).sort((a, b) => b[1].modal - a[1].modal).map(([k, v]) => `<tr><td>${k}</td><td class="num">${v.qty.toLocaleString('id-ID')}</td><td class="num">${fmtRp(v.modal)}</td></tr>`).join('');
+  const tanpaSku = Object.entries(m.tanpaHarga.sku).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([k, q]) => `${k} (${q})`).join(', ');
+  return `<div class="panel" id="panelModalBelumCair">
+      <h2 style="margin:0 0 4px;">Modal Barang Belum Cair <span class="pill">${m.qty.toLocaleString('id-ID')} pcs</span></h2>
+      <div class="desc" style="margin-top:0;">Aset barang yang masih di perjalanan / belum cair: harga konveksi per pcs (Data Master) &times; qty, dari order di "Pesanan Menunggu Cair". Order batal, gagal, dan retur/pengembalian TIDAK dihitung. Ini kondisi saat ini, tidak mengikuti filter periode.</div>
+      <div class="kpi-value" style="margin:6px 0;">${fmtRp(m.total)}</div>
+      <div class="desc">${m.nOrder.toLocaleString('id-ID')} order &middot; ${m.nBaris.toLocaleString('id-ID')} baris SKU${(m.dikecualikan.retur || m.dikecualikan.batal) ? ` &middot; dikecualikan: ${m.dikecualikan.retur.toLocaleString('id-ID')} pcs retur, ${m.dikecualikan.batal.toLocaleString('id-ID')} pcs batal/gagal` : ''}</div>
+      ${m.tanpaHarga.nBaris ? `<div class="desc" style="color:var(--err);">&#9888; ${m.tanpaHarga.qty.toLocaleString('id-ID')} pcs (${m.tanpaHarga.nBaris} baris) TIDAK ikut dihitung karena harga konveksinya tidak ketemu: ${tanpaSku}. Lengkapi harga/SKU di Data Master supaya total ini utuh.</div>` : ''}
+      ${m.nTanpaStatus ? `<div class="desc" style="color:var(--err);">&#9888; ${m.nTanpaStatus.toLocaleString('id-ID')} baris berasal dari upload lama tanpa data status, jadi retur belum bisa dikenali. Upload ulang file Order lewat "Update Daftar Pesanan" supaya akurat.</div>` : ''}
+      ${m.nBaris ? `<div class="grid2" style="margin-top:10px;">
+        <div style="overflow-x:auto;"><table class="data compact"><thead><tr><th>Toko</th><th class="num">Qty</th><th class="num">Modal</th></tr></thead><tbody>${baris(m.perToko)}</tbody></table></div>
+        <div style="overflow-x:auto;"><table class="data compact"><thead><tr><th>Produk</th><th class="num">Qty</th><th class="num">Modal</th></tr></thead><tbody>${baris(m.perProduk)}</tbody></table></div>
+      </div>` : '<div class="empty-note">Tidak ada pesanan menunggu cair.</div>'}
+    </div>`;
+}
+function computeModalBelumCair() {
+  const settledKeys = new Set(STATE.orderDb.map(r => r.orderId + '|' + r.sku));
+  const out = { total: 0, qty: 0, nBaris: 0, nOrder: 0, perToko: {}, perProduk: {}, tanpaHarga: { qty: 0, nBaris: 0, sku: {} }, dikecualikan: { retur: 0, batal: 0 }, nTanpaStatus: 0 };
+  const orderIds = new Set();
+  Object.entries(STATE.pendingOrderSku).forEach(([orderId, rows]) => {
+    (rows || []).forEach(r => {
+      if (settledKeys.has(orderId + '|' + r.sku)) return;
+      const qty = r.qty || 1;
+      if (r.retur) { out.dikecualikan.retur += qty; return; }
+      if (/batal|dibatalkan|gagal/i.test(r.statusPesanan || '')) { out.dikecualikan.batal += qty; return; }
+      if (r.statusPesanan == null) out.nTanpaStatus++;
+      const harga = lookupHargaKonveksiBySku(r.sku);
+      const toko = r.storeName || 'Tidak diketahui';
+      const pr = r.sku ? STATE.products.find(x => x.prefix === String(r.sku).toUpperCase().slice(0, 3)) : null;
+      const produk = pr ? pr.nama : (r.sku ? String(r.sku).toUpperCase().slice(0, 3) : 'SKU kosong');
+      orderIds.add(orderId);
+      out.nBaris++;
+      if (harga == null) {
+        out.tanpaHarga.qty += qty; out.tanpaHarga.nBaris++;
+        const k = r.sku || '(SKU kosong)'; out.tanpaHarga.sku[k] = (out.tanpaHarga.sku[k] || 0) + qty;
+        return;
+      }
+      const nilai = harga * qty;
+      out.total += nilai; out.qty += qty;
+      const t = out.perToko[toko] = out.perToko[toko] || { qty: 0, modal: 0 }; t.qty += qty; t.modal += nilai;
+      const g = out.perProduk[produk] = out.perProduk[produk] || { qty: 0, modal: 0 }; g.qty += qty; g.modal += nilai;
+    });
+  });
+  out.nOrder = orderIds.size;
+  return out;
+}
+
 async function uploadOrderListOnly(store, orderFile) {
   const wb = XLSX.read(await orderFile.arrayBuffer(), { type:'array' }); // TANPA cellDates -- baca angka mentah
   let count = 0, nDibatalkan = 0, nSkuDiturunkan = 0;
@@ -4379,7 +4433,9 @@ async function uploadOrderListOnly(store, orderFile) {
       // dipakai HANYA utk KPI "Omzet Estimasi (Belum Cair)" di Dashboard, BUKAN pengganti pendapatan resmi
       // yg baru ada setelah order ini benar2 cair lewat Income. Kolom "Subtotal Pesanan" di file Order.all
       // asli tersimpan sbg TEKS format Indonesia (mis. "359.000") -- pakai parseAngkaID, bukan Number() polos.
-      byOrder[id].push({ sku: o['Nomor Referensi SKU'], qty: Number(o['Jumlah'])||0, warna: parseWarna(o['Nama Variasi']), storeName: store.nama, tanggalPesan: toIso(o['Waktu Pesanan Dibuat']), estimasiPendapatan: parseAngkaID(o['Subtotal Pesanan']) });
+      byOrder[id].push({ sku: o['Nomor Referensi SKU'], qty: Number(o['Jumlah'])||0, warna: parseWarna(o['Nama Variasi']), storeName: store.nama, tanggalPesan: toIso(o['Waktu Pesanan Dibuat']), estimasiPendapatan: parseAngkaID(o['Subtotal Pesanan']),
+        // (revisi-76) status utk panel Dashboard "Modal Barang Belum Cair": retur = kolom 'Status Pembatalan/ Pengembalian' terisi (mis. 'Permintaan Disetujui')
+        statusPesanan: String(o['Status Pesanan'] || ''), retur: !!String(o['Status Pembatalan/ Pengembalian'] || '').trim() });
       statusById[id] = o['Status Pesanan'];
     });
     Object.entries(byOrder).forEach(([id, rows]) => {
@@ -4400,7 +4456,7 @@ async function uploadOrderListOnly(store, orderFile) {
       // sepadan dgn "Subtotal Pesanan" Shopee -- omset produk sblm ongkir/biaya, blm cair). Kolom ini di file
       // TikTok/Tokopedia asli tersimpan sbg TEKS angka polos (mis. "253890", tanpa titik ribuan) -- parseAngkaID
       // tetap aman dipakai (angka polos lolos apa adanya).
-      byOrder[id].push({ sku: o['Seller SKU'], qty: Number(o['Quantity'])||0, warna: parseWarna(o['Variation']), storeName: store.nama, tanggalPesan: toIso(o['Created Time']), estimasiPendapatan: parseAngkaID(o['SKU Subtotal After Discount']) });
+      byOrder[id].push({ sku: o['Seller SKU'], qty: Number(o['Quantity'])||0, warna: parseWarna(o['Variation']), storeName: store.nama, tanggalPesan: toIso(o['Created Time']), estimasiPendapatan: parseAngkaID(o['SKU Subtotal After Discount']), statusPesanan: String(o['Order Status'] || '') });
       statusById[id] = o['Order Status'];
     });
     Object.entries(byOrder).forEach(([id, rows]) => {
@@ -11521,6 +11577,7 @@ function renderDashboard(container) {
   // marketing" ("walaupun ada kemungkinan gagal, itu bukti marketing sudah bekerja") -- tapi tetap dipisah
   // jelas (bukan dicampur diam2) sesuai konvensi app ini: Total Omzet = Sudah Cair + Estimasi Belum Cair.
   const estimasiBelumCair = computeOmzetEstimasiBelumCair(dashFilter.dari, dashFilter.sampai);
+  const modalBelumCair = computeModalBelumCair();
   const totalOmzet = totalOmzetCair + estimasiBelumCair.total;
   const totalQty = rows.reduce((s,r) => s + (r.qty||1), 0);
   // DULU: totalProfit = rows.reduce((s,r) => s + (r.profit||0), 0) -- SALAH, krn field `profit` di tiap baris
@@ -11700,6 +11757,8 @@ function renderDashboard(container) {
         <div class="kpi-value">${fmtRp(totalProfit)}</div>
       </div>
     </div>
+
+    ${htmlPanelModalBelumCair(modalBelumCair)}
 
     <div class="two-col-row">
       <div class="panel" style="flex:2 1 420px; min-width:0;">
