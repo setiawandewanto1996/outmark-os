@@ -2248,7 +2248,13 @@ const TIKTOK_NONFEE_COLS = ['ID Pesanan/Penyesuaian', 'Jenis transaksi', 'Total 
   // persis), jadi 2 order ini sudah masuk jalur zeroSettlementSkipped (dilewati total dari processWeeklyBatch
   // SEBELUM sumCategory dipanggil sama sekali) -- kolom ini murni reversal ongkir dari refund, tidak pernah
   // ikut dihitung sbg biaya order aktif manapun, aman diredam.
-  'Pengembalian ongkir yang dibayar pembeli'];
+  'Pengembalian ongkir yang dibayar pembeli',
+  // 'Ongkir pengembalian barang (yang ditanggung pembeli)' ditambah 2026-12-11 (revisi-74, laporan Setiawan, file
+  // Income TIKTOK_UJUSO): dicek lgs di file asli -- 1 order (refund penuh, settlement NEGATIF -> sudah masuk jalur
+  // returAdjustments, SELURUH settlement-nya dicatat sbg biaya retur) dgn Ongkir -75.000 = 'Ongkir yang ditanggung
+  // platform' -28.000 + kolom ini -47.000. Kolom ini cuma RINCIAN dari 'Ongkir' yg sudah ada di 'Total Biaya'
+  // (Pendapatan -199.000 + Total Biaya -56.652 = settlement -255.652 persis), bukan biaya tambahan -- aman diredam.
+  'Ongkir pengembalian barang (yang ditanggung pembeli)'];
 
 // JARING PENGAMAN (ditambahkan 2026-10-23 setelah bug "Biaya layanan Program Growth Xtra" di atas): cari kolom
 // apa pun di baris header file Income yg (a) BUKAN salah satu kolom biaya yg sudah dikenal di *_CATMAP, (b)
