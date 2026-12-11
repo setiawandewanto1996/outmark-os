@@ -4354,15 +4354,27 @@ function computeOmzetEstimasiBelumCair(dari, sampai) {
 
 async function uploadOrderListOnly(store, orderFile) {
   const wb = XLSX.read(await orderFile.arrayBuffer(), { type:'array' }); // TANPA cellDates -- baca angka mentah
-  let count = 0, nDibatalkan = 0;
+  let count = 0, nDibatalkan = 0, nSkuDiturunkan = 0;
   function toIso(v) { return excelSerialToISO(v); }
   const STATUS_BATAL = new Set(['Batal', 'Dibatalkan']); // istilah beda per platform, artinya sama
   if (store.platform === 'Shopee') {
     const objs = rowsToObjects(sheetToRows(wb.Sheets['orders']), 0, 1);
     const byOrder = {}; const statusById = {};
+    // (revisi-75, 2026-12-11) Setiawan: 2 order ROVEE "tidak ketemu SKU-nya" padahal file Order sudah diimport. Penyebab (dicek
+    // di file asli): kolom "Nomor Referensi SKU" di Shopee KOSONG utk 2 order itu (varian "Black/Green - Tanpa Hijab,S/M") --
+    // varian yg SAMA di order lain terisi (RVTHTM01 / RVTOGR01). Jadi SKU kosong diisi dari baris lain di FILE YG SAMA yg
+    // punya SKU Induk + Nama Produk + Nama Variasi persis sama, HANYA kalau jawabannya TUNGGAL (tepat 1 SKU berbeda);
+    // ambigu/tidak ada pembanding -> dibiarkan kosong spt dulu (tidak menebak).
+    const skuPerVarian = {};
+    const kunciVarian = o => [o['SKU Induk'], o['Nama Produk'], o['Nama Variasi']].map(x => String(x == null ? '' : x).trim()).join('|');
+    objs.forEach(o => { const sk = String(o['Nomor Referensi SKU'] == null ? '' : o['Nomor Referensi SKU']).trim(); if (sk) { const k = kunciVarian(o); (skuPerVarian[k] = skuPerVarian[k] || new Set()).add(sk); } });
     objs.forEach(o => {
       const id = String(o['No. Pesanan']);
       byOrder[id] = byOrder[id] || [];
+      if (!String(o['Nomor Referensi SKU'] == null ? '' : o['Nomor Referensi SKU']).trim()) {
+        const kand = skuPerVarian[kunciVarian(o)];
+        if (kand && kand.size === 1) { o['Nomor Referensi SKU'] = Array.from(kand)[0]; nSkuDiturunkan++; }
+      }
       // estimasiPendapatan: perkiraan omset dari "Subtotal Pesanan" (blm cair, blm dipotong komisi/biaya) --
       // dipakai HANYA utk KPI "Omzet Estimasi (Belum Cair)" di Dashboard, BUKAN pengganti pendapatan resmi
       // yg baru ada setelah order ini benar2 cair lewat Income. Kolom "Subtotal Pesanan" di file Order.all
@@ -4397,7 +4409,7 @@ async function uploadOrderListOnly(store, orderFile) {
     });
   }
   await saveState();
-  return { count, nDibatalkan };
+  return { count, nDibatalkan, nSkuDiturunkan };
 }
 
 function renderImport(container) {
@@ -4611,8 +4623,8 @@ function renderImport(container) {
       if (!store || !orderFile) { showMsg(msg, 'err', 'Pilih toko dan file dulu.'); return; }
       showMsg(msg, 'info', 'Memproses...');
       try {
-        const { count, nDibatalkan } = await uploadOrderListOnly(store, orderFile);
-        showMsg(msg, 'ok', `${count} pesanan dari ${store.nama} diperbarui/diingat sistem.` + (nDibatalkan ? ` ${nDibatalkan} order yang sebelumnya menunggu ternyata dibatalkan -- otomatis dikeluarkan dari daftar.` : ''));
+        const { count, nDibatalkan, nSkuDiturunkan } = await uploadOrderListOnly(store, orderFile);
+        showMsg(msg, 'ok', `${count} pesanan dari ${store.nama} diperbarui/diingat sistem.` + (nDibatalkan ? ` ${nDibatalkan} order yang sebelumnya menunggu ternyata dibatalkan -- otomatis dikeluarkan dari daftar.` : '') + (nSkuDiturunkan ? ` ${nSkuDiturunkan} baris di file ini "Nomor Referensi SKU"-nya kosong dari Shopee -- SKU-nya diisi otomatis dari order lain yg variasinya sama persis.` : ''));
         renderImport(container);
       } catch (e) {
         showMsg(msg, 'err', 'Gagal: ' + e.message);
