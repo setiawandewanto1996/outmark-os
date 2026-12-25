@@ -4352,6 +4352,12 @@ function computeOmzetEstimasiBelumCair(dari, sampai) {
   return { total, qty, nBaris };
 }
 
+// (revisi-78, 2026-12-25) Setiawan: panel Modal Barang Belum Cair menampilkan 'Seller sku input by the seller in the product system.' sbg SKU tanpa harga.
+// Itu BUKAN produk: baris KETERANGAN KOLOM di bawah header sheet OrderSKUList file Order TikTok/Tokopedia (tiap kolom diberi deskripsi), ikut terbaca
+// sbg 1 pesanan. Dikenali dari teks deskripsinya / ID pesanan yg bukan angka -- dibuang saat upload & diabaikan di perhitungan (data lama di state).
+function adalahBarisKeteranganKolom(orderId, sku) {
+  return /seller sku input by the seller|input by the seller in the product system/i.test(String(sku || '')) || /unique order id/i.test(String(orderId || ''));
+}
 // (revisi-76, 2026-12-11) Setiawan: "berapa modal (uang) produk yg statusnya belum cair / masih proses pengiriman, yg gagal & batal jangan
 // dihitung -- utk hitung aset". MODAL = harga konveksi per pcs (Data Master, lookupHargaKonveksiBySku) x qty -- BUKAN modal kontrak
 // investor. Populasi = STATE.pendingOrderSku (order dari "Update Daftar Pesanan" yg belum ketemu pasangan cair di Income) dikurangi:
@@ -4367,6 +4373,8 @@ function htmlPanelModalBelumCair(m) {
       <div class="kpi-value" style="margin:6px 0;">${fmtRp(m.total)}</div>
       <div class="desc">${m.nOrder.toLocaleString('id-ID')} order &middot; ${m.nBaris.toLocaleString('id-ID')} baris SKU${(m.dikecualikan.retur || m.dikecualikan.batal) ? ` &middot; dikecualikan: ${m.dikecualikan.retur.toLocaleString('id-ID')} pcs retur, ${m.dikecualikan.batal.toLocaleString('id-ID')} pcs batal/gagal` : ''}</div>
       ${m.tanpaHarga.nBaris ? `<div class="desc" style="color:var(--err);">&#9888; ${m.tanpaHarga.qty.toLocaleString('id-ID')} pcs (${m.tanpaHarga.nBaris} baris) TIDAK ikut dihitung karena harga konveksinya tidak ketemu: ${tanpaSku}. Lengkapi harga/SKU di Data Master supaya total ini utuh.</div>` : ''}
+      ${m.tanpaHarga.rincian.length ? `<details style="margin:6px 0;"><summary style="cursor:pointer; font-size:12.5px; font-weight:600;">Lihat ${m.tanpaHarga.rincian.length} baris yang harganya tidak ketemu</summary>
+        <div style="overflow-x:auto; margin-top:6px;"><table class="data compact"><thead><tr><th>Order ID</th><th>Toko</th><th>SKU</th><th>Warna</th><th class="num">Qty</th><th>Sebab</th></tr></thead><tbody>${m.tanpaHarga.rincian.slice(0, 100).map(x => `<tr><td style="font-family:'IBM Plex Mono',monospace;font-size:10.5px;">${x.orderId}</td><td>${x.toko}</td><td style="font-size:10.5px;">${x.sku || '(kosong)'}</td><td>${x.warna || '-'}</td><td class="num">${x.qty}</td><td style="font-size:11px;">${x.alasan}</td></tr>`).join('')}</tbody></table>${m.tanpaHarga.rincian.length > 100 ? `<div class="desc">Menampilkan 100 dari ${m.tanpaHarga.rincian.length} baris.</div>` : ''}</div></details>` : ''}
       ${m.nTanpaStatus ? `<div class="desc" style="color:var(--err);">&#9888; ${m.nTanpaStatus.toLocaleString('id-ID')} baris berasal dari upload lama tanpa data status, jadi retur belum bisa dikenali. Upload ulang file Order lewat "Update Daftar Pesanan" supaya akurat.</div>` : ''}
       ${m.nBaris ? `<div class="grid2" style="margin-top:10px;">
         <div style="overflow-x:auto;"><table class="data compact"><thead><tr><th>Toko</th><th class="num">Qty</th><th class="num">Modal</th></tr></thead><tbody>${baris(m.perToko)}</tbody></table></div>
@@ -4376,11 +4384,12 @@ function htmlPanelModalBelumCair(m) {
 }
 function computeModalBelumCair() {
   const settledKeys = new Set(STATE.orderDb.map(r => r.orderId + '|' + r.sku));
-  const out = { total: 0, qty: 0, nBaris: 0, nOrder: 0, perToko: {}, perProduk: {}, tanpaHarga: { qty: 0, nBaris: 0, sku: {} }, dikecualikan: { retur: 0, batal: 0 }, nTanpaStatus: 0 };
+  const out = { total: 0, qty: 0, nBaris: 0, nOrder: 0, perToko: {}, perProduk: {}, tanpaHarga: { qty: 0, nBaris: 0, sku: {}, rincian: [] }, dikecualikan: { retur: 0, batal: 0 }, nTanpaStatus: 0 };
   const orderIds = new Set();
   Object.entries(STATE.pendingOrderSku).forEach(([orderId, rows]) => {
     (rows || []).forEach(r => {
       if (settledKeys.has(orderId + '|' + r.sku)) return;
+      if (adalahBarisKeteranganKolom(orderId, r.sku)) return; // bukan pesanan (lihat revisi-78)
       const qty = r.qty || 1;
       if (r.retur) { out.dikecualikan.retur += qty; return; }
       if (/batal|dibatalkan|gagal/i.test(r.statusPesanan || '')) { out.dikecualikan.batal += qty; return; }
@@ -4394,6 +4403,7 @@ function computeModalBelumCair() {
       if (harga == null) {
         out.tanpaHarga.qty += qty; out.tanpaHarga.nBaris++;
         const k = r.sku || '(SKU kosong)'; out.tanpaHarga.sku[k] = (out.tanpaHarga.sku[k] || 0) + qty;
+        out.tanpaHarga.rincian.push({ orderId, toko, sku: r.sku || '', warna: r.warna || '', qty, tanggalPesan: r.tanggalPesan || '', alasan: diagnoseMissingHargaKonveksi(r.sku) });
         return;
       }
       const nilai = harga * qty;
@@ -4449,8 +4459,10 @@ async function uploadOrderListOnly(store, orderFile) {
     // PERTAMA tiap file OrderSKUList selalu terlewat diam2, cek langsung file asli user 2026-09-10).
     const objs = rowsToObjects(sheetToRows(wb.Sheets['OrderSKUList']), 0, 1);
     const byOrder = {}; const statusById = {};
+    Object.keys(STATE.pendingOrderSku).forEach(k => { if (adalahBarisKeteranganKolom(k, '') || (STATE.pendingOrderSku[k] || []).some(r => adalahBarisKeteranganKolom(k, r.sku))) delete STATE.pendingOrderSku[k]; });
     objs.forEach(o => {
       const id = String(o['Order ID']);
+      if (adalahBarisKeteranganKolom(id, o['Seller SKU']) || !/^\d{8,}$/.test(id)) return; // baris keterangan kolom (bukan pesanan)
       byOrder[id] = byOrder[id] || [];
       // estimasiPendapatan: sama spt Shopee di atas, tp pakai "SKU Subtotal After Discount" (per-baris SKU,
       // sepadan dgn "Subtotal Pesanan" Shopee -- omset produk sblm ongkir/biaya, blm cair). Kolom ini di file
