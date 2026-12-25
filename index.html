@@ -10584,8 +10584,6 @@ function parseHalamanMutasi(items, ctx) {
   if (!dateItems.length) return;
   const tanggalX = Math.min(...dateItems.map(i => i.x));
   const batasTanggal = tanggalX + 0.3 * (colRincian - tanggalX);
-  const body = items.filter(i => i.y < headerY - 1 && i.y > 45) // buang header halaman (di atas tabel) & footer (y<=45)
-    .slice().sort((a, b) => (Math.round(b.y) - Math.round(a.y)) || (a.x - b.x));
   const kolomDari = (it) => {
     if (it.x < batasTanggal) return 'tanggal';
     if (it.x < colRincian - 4) return 'sumber';
@@ -10593,6 +10591,15 @@ function parseHalamanMutasi(items, ctx) {
     if (it.x < numericStart) return 'catatan';
     return (it.x + it.w) <= batasJumlahSaldo ? 'jumlah' : 'saldo';
   };
+  // (revisi-82, 2026-12-25) Setiawan: "saat aku upload file ujuso ini, deskripsinya ngaco, lompat dia". Penyebab (dicek di PDF Jago 25 Des):
+  // teks Catatan (font lebih kecil) baseline-nya ~0,8 poin LEBIH TINGGI dari teks Tanggal di baris yg sama. Diurutkan hanya dgn Math.round(y),
+  // Catatan kadang jatuh SEBELUM tanggal barisnya sendiri -> ikut terhitung ke transaksi DI ATASNYA (catatan "Plastik Orange" nyasar ke baris
+  // sebelumnya, "Ongkir Baraya" ke baris sebelumnya, dst). Perbaikan: kolom selain Tanggal diurutkan dgn y digeser 3 poin ke bawah (jarak antar baris
+  // teks >= 10 poin, jadi aman) supaya selalu diproses SETELAH tanggal barisnya sendiri.
+  const TOLERANSI_BARIS_MUTASI = 3;
+  const yUrut = (it) => Math.round(kolomDari(it) === 'tanggal' ? it.y : it.y - TOLERANSI_BARIS_MUTASI);
+  const body = items.filter(i => i.y < headerY - 1 && i.y > 45) // buang header halaman (di atas tabel) & footer (y<=45)
+    .slice().sort((a, b) => (yUrut(b) - yUrut(a)) || (a.x - b.x));
   body.forEach(it => {
     const kol = kolomDari(it);
     if (kol === 'tanggal') {
@@ -10844,15 +10851,26 @@ function ringkasanFileMutasi() {
 function gabungkanMutasiBaru(parsed, namaFile) {
   STATE.mutasiBank = STATE.mutasiBank || [];
   const ada = new Set(STATE.mutasiBank.map(m => m.id));
-  let baru = 0, duplikat = 0;
+  let baru = 0, duplikat = 0, diperbaiki = 0;
   const sekarang = new Date().toISOString();
+  // (revisi-82) transaksi yg SUDAH ada: teks hasil parse (nama/akun/rincian/catatan) disegarkan dgn hasil parser terbaru -- supaya catatan yg dulu
+  // tertukar (bug urutan baris) terkoreksi dgn upload ulang PDF yg sama. Klasifikasi (klas), id, dan data lain TIDAK disentuh.
+  const idx = new Map(STATE.mutasiBank.map(m => [m.id, m]));
   parsed.transaksi.forEach(t => {
-    if (ada.has(t.id)) { duplikat++; return; }
+    if (ada.has(t.id)) {
+      duplikat++;
+      const lama = idx.get(t.id);
+      if (lama && ['nama', 'akun', 'rincian', 'catatan'].some(k => String(lama[k] || '') !== String(t[k] || ''))) {
+        ['nama', 'akun', 'rincian', 'catatan'].forEach(k => { lama[k] = t[k] || ''; });
+        diperbaiki++;
+      }
+      return;
+    }
     ada.add(t.id);
     STATE.mutasiBank.push({ ...t, rekening: parsed.rekening || null, sumberFile: namaFile || null, importedAt: sekarang, klas: null });
     baru++;
   });
-  return { baru, duplikat };
+  return { baru, duplikat, diperbaiki };
 }
 function hitungRekapMutasi(dari, sampai) {
   const inRange = (t) => { const d = String(t || '').slice(0, 10); return (!dari || d >= dari) && (!sampai || d <= sampai); };
@@ -11048,7 +11066,7 @@ function renderMutasiBank(container) {
       const hasil = parseMutasiJago(pages);
       if (!hasil.transaksi.length) { showMsg(msg, 'err', 'Tidak ada transaksi yang terbaca. Saat ini format yang didukung: "Pocket Transactions History" Bank Jago (PDF dari aplikasi Jago).'); return; }
       const g = gabungkanMutasiBaru(hasil, file.name);
-      let teks = `${hasil.transaksi.length} transaksi terbaca (${g.baru} baru, ${g.duplikat} sudah ada).`;
+      let teks = `${hasil.transaksi.length} transaksi terbaca (${g.baru} baru, ${g.duplikat} sudah ada${g.diperbaiki ? `, ${g.diperbaiki} di antaranya teks/catatannya diperbaiki` : ''}).`;
       teks += hasil.validasi.cocok ? ' Saldo berjalan cocok ✓.' : ' ⚠ ' + hasil.peringatan.join(' ');
       if (hasil.validasi.cocok && hasil.peringatan.length) teks += ' ⚠ ' + hasil.peringatan.join(' ');
       showMsg(msg, 'info', 'Menyimpan ke Google Drive...');
