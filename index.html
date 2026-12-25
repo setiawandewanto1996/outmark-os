@@ -2176,13 +2176,16 @@ const SHOPEE_CATMAP = {
   // py selisih PERSIS Rp2.000 (pendapatan + biaya yg sudah dikenal - "Total Penghasilan"), dan nilai kolom ini
   // di tiap order itu PERSIS -Rp2.000 -- pola identik Kategori H/Growth Xtra, kolom biaya baru dari Shopee yg
   // belum dipetakan, bikin Gross/Nett Profit tampil lebih besar dari sebenarnya utk order yg kena biaya ini.
+  // 'Biaya Layanan Promo XTRA+' ditambah 2026-12-25 (revisi-79, laporan Setiawan: "1 kolom biaya tidak dikenali", SHOPEE_UOUT, 63 order, Rp -1.276.073).
+  // Dicek ke file Income asli (15-25 Des): Harga Produk + semua biaya dikenali + kolom ini = Total Penghasilan PERSIS utk semua order
+  // bersettlement positif (mis. 359.000 -> -23.335 = 6,5%), jadi memang biaya yg dipotong Shopee (nama baru program Promo XTRA), bukan catatan.
   // 'Layanan Produk Pre-Order' & 'Biaya Layanan Promo XTRA (Promo XTRA+ Free Trial)' ditambah 2026-12-04 (laporan Setiawan: "2 kolom
   // biaya tidak dikenali" di preview import, file Income UOUT 22 Nov-4 Des) -- dikonfirmasi lewat rekonsiliasi LANGSUNG ke file asli
   // (331 order; pendapatan + semua biaya yg sudah dikenal dibandingkan ke "Total Penghasilan"): dari 52 order yg selisih, 49 selisihnya
   // PERSIS sama dgn dua kolom ini (48 order 'Layanan Produk Pre-Order', total -Rp241.211, tiap order 1,3%-3% dari harga produk; 1 order
   // 'Promo XTRA+ Free Trial' -Rp16.155 = 4,5% dari Rp359.000, tarif yg sama dgn 'Biaya Layanan Promo XTRA' biasa). Keduanya biaya Shopee
   // yg nyata dipotong dari penghasilan -> kategori biaya layanan (paralel TikTok 'Biaya layanan pre-order' di TIKTOK_CATMAP).
-  biaya_layanan: ['Biaya Proses Pesanan','Biaya Gratis Ongkir XTRA - Ukuran Biasa (Kategori F)','Biaya Gratis Ongkir XTRA - Ukuran Biasa (Kategori H)','Biaya Layanan Promo XTRA','Biaya Layanan Promo XTRA (Promo XTRA+ Free Trial)','Biaya Layanan Shopee Live XTRA','Promo Gratis Ongkir dari Penjual','Layanan Produk Pre-Order'],
+  biaya_layanan: ['Biaya Proses Pesanan','Biaya Gratis Ongkir XTRA - Ukuran Biasa (Kategori F)','Biaya Gratis Ongkir XTRA - Ukuran Biasa (Kategori H)','Biaya Layanan Promo XTRA','Biaya Layanan Promo XTRA (Promo XTRA+ Free Trial)','Biaya Layanan Promo XTRA+','Biaya Layanan Shopee Live XTRA','Promo Gratis Ongkir dari Penjual','Layanan Produk Pre-Order'],
   biaya_pembayaran: ['Biaya Pembayaran','Biaya Transaksi'],
   komisi_afiliasi: ['Biaya Komisi AMS'], // AMS = Affiliate Marketing Solutions
   komisi_dinamis: [],
@@ -4364,6 +4367,33 @@ function adalahBarisKeteranganKolom(orderId, sku) {
 // (a) yg sudah ada di orderDb (data nyangkut/basi), (b) retur/pengembalian (kolom 'Status Pembatalan/ Pengembalian' terisi),
 // (c) status mengandung batal/dibatalkan/gagal (order batal biasanya sudah dibuang saat upload). Snapshot saat ini, TIDAK terikat filter tanggal.
 // Baris tanpa harga konveksi TIDAK dikira nol diam2 -- dihitung terpisah (tanpaHarga) supaya totalnya tidak kelihatan lebih kecil tanpa sadar.
+let modalRincianTerbuka = false; // panel rincian SKU tetap terbuka setelah Simpan (render ulang Dashboard)
+// (revisi-80, 2026-12-25) Setiawan: "bagaimana agar ketahuan nomor pesanan yang mana, lalu aku tinggal input manual SKU-nya".
+// Isi SKU manual utk 1 baris pesanan menunggu cair. Diperiksa dulu: SKU harus punya harga konveksi (lookupHargaKonveksiBySku) -- kalau tidak
+// ditolak dgn alasan (diagnoseMissingHargaKonveksi), supaya tidak menyimpan SKU salah ketik. Disimpan ke baris pending (dipakai proses Income)
+// DAN STATE.skuManual (diterapkan ulang kalau file Order diupload lagi & baris itu masih kosong SKU-nya -- lihat terapkanSkuManual).
+async function simpanSkuManualPending(orderId, idx, nilai) {
+  const sku = String(nilai || '').trim().toUpperCase();
+  if (!sku) return { ok: false, pesan: 'SKU belum diisi.' };
+  const rows = STATE.pendingOrderSku[orderId];
+  const row = rows && rows[idx];
+  if (!row) return { ok: false, pesan: 'Baris pesanan tidak ditemukan (mungkin sudah cair / terhapus). Muat ulang halaman.' };
+  if (lookupHargaKonveksiBySku(sku) == null) return { ok: false, pesan: 'Harga konveksi SKU ini tidak ketemu: ' + diagnoseMissingHargaKonveksi(sku) };
+  row.sku = sku;
+  STATE.skuManual = STATE.skuManual || {};
+  STATE.skuManual[orderId + '|' + idx] = { sku, warna: row.warna || '' };
+  await saveState();
+  return { ok: true, sku };
+}
+// Terapkan SKU manual yg pernah diisi ke hasil parse file Order baru (byOrder: {orderId: [rows]}) -- hanya utk baris yg SKU-nya masih kosong
+// dan warna-nya sama (jaga-jaga urutan baris di file berubah).
+function terapkanSkuManual(byOrder) {
+  const m = STATE.skuManual || {};
+  Object.entries(byOrder).forEach(([id, rows]) => rows.forEach((r, i) => {
+    const e = m[id + '|' + i];
+    if (e && !String(r.sku == null ? '' : r.sku).trim() && String(e.warna || '') === String(r.warna || '')) r.sku = e.sku;
+  }));
+}
 function htmlPanelModalBelumCair(m) {
   const baris = (obj) => Object.entries(obj).sort((a, b) => b[1].modal - a[1].modal).map(([k, v]) => `<tr><td>${k}</td><td class="num">${v.qty.toLocaleString('id-ID')}</td><td class="num">${fmtRp(v.modal)}</td></tr>`).join('');
   const tanpaSku = Object.entries(m.tanpaHarga.sku).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([k, q]) => `${k} (${q})`).join(', ');
@@ -4373,8 +4403,12 @@ function htmlPanelModalBelumCair(m) {
       <div class="kpi-value" style="margin:6px 0;">${fmtRp(m.total)}</div>
       <div class="desc">${m.nOrder.toLocaleString('id-ID')} order &middot; ${m.nBaris.toLocaleString('id-ID')} baris SKU${(m.dikecualikan.retur || m.dikecualikan.batal) ? ` &middot; dikecualikan: ${m.dikecualikan.retur.toLocaleString('id-ID')} pcs retur, ${m.dikecualikan.batal.toLocaleString('id-ID')} pcs batal/gagal` : ''}</div>
       ${m.tanpaHarga.nBaris ? `<div class="desc" style="color:var(--err);">&#9888; ${m.tanpaHarga.qty.toLocaleString('id-ID')} pcs (${m.tanpaHarga.nBaris} baris) TIDAK ikut dihitung karena harga konveksinya tidak ketemu: ${tanpaSku}. Lengkapi harga/SKU di Data Master supaya total ini utuh.</div>` : ''}
-      ${m.tanpaHarga.rincian.length ? `<details style="margin:6px 0;"><summary style="cursor:pointer; font-size:12.5px; font-weight:600;">Lihat ${m.tanpaHarga.rincian.length} baris yang harganya tidak ketemu</summary>
-        <div style="overflow-x:auto; margin-top:6px;"><table class="data compact"><thead><tr><th>Order ID</th><th>Toko</th><th>SKU</th><th>Warna</th><th class="num">Qty</th><th>Sebab</th></tr></thead><tbody>${m.tanpaHarga.rincian.slice(0, 100).map(x => `<tr><td style="font-family:'IBM Plex Mono',monospace;font-size:10.5px;">${x.orderId}</td><td>${x.toko}</td><td style="font-size:10.5px;">${x.sku || '(kosong)'}</td><td>${x.warna || '-'}</td><td class="num">${x.qty}</td><td style="font-size:11px;">${x.alasan}</td></tr>`).join('')}</tbody></table>${m.tanpaHarga.rincian.length > 100 ? `<div class="desc">Menampilkan 100 dari ${m.tanpaHarga.rincian.length} baris.</div>` : ''}</div></details>` : ''}
+      ${m.tanpaHarga.rincian.length ? `<details id="detailTanpaHarga" ${modalRincianTerbuka ? 'open' : ''} style="margin:6px 0;"><summary style="cursor:pointer; font-size:12.5px; font-weight:600;">Lihat ${m.tanpaHarga.rincian.length} baris yang harganya tidak ketemu &amp; isi SKU-nya</summary>
+        <div class="desc" style="margin-top:6px;">Ketik SKU yang benar di kolom "SKU" (mis. OSWBLK03) lalu klik <b>Simpan</b>. SKU diperiksa dulu ke Data Master -- kalau harga konveksinya ketemu baru disimpan, dan modalnya langsung ikut terhitung. SKU yang kamu isi tetap diingat walau file Order diupload ulang.</div>
+        <div style="overflow-x:auto; margin-top:6px;"><table class="data compact"><thead><tr><th>Order ID</th><th>Toko</th><th>Tgl Pesan</th><th>Warna</th><th class="num">Qty</th><th class="num">Estimasi</th><th>SKU</th><th></th></tr></thead><tbody>${m.tanpaHarga.rincian.slice(0, 100).map(x => `<tr data-sku-baris="1" data-order="${x.orderId}" data-idx="${x.idx}">
+          <td style="font-family:'IBM Plex Mono',monospace;font-size:10.5px;">${x.orderId}</td><td>${x.toko}</td><td style="font-size:11px;">${x.tanggalPesan ? String(x.tanggalPesan).slice(0, 10) : '-'}</td><td>${x.warna || '-'}</td><td class="num">${x.qty}</td><td class="num">${x.estimasi ? fmtRp(x.estimasi) : '-'}</td>
+          <td><input type="text" data-sku-input="1" value="${x.sku}" placeholder="isi SKU" style="width:120px; font-family:'IBM Plex Mono',monospace; font-size:11px; text-transform:uppercase;"><div style="font-size:10.5px; color:var(--ink-soft);">${x.alasan}</div><div data-sku-msg="1" style="font-size:11px;"></div></td>
+          <td><button class="btn btn-ghost" data-sku-simpan="1" style="padding:3px 10px; font-size:11px;">Simpan</button></td></tr>`).join('')}</tbody></table>${m.tanpaHarga.rincian.length > 100 ? `<div class="desc">Menampilkan 100 dari ${m.tanpaHarga.rincian.length} baris.</div>` : ''}</div></details>` : ''}
       ${m.nTanpaStatus ? `<div class="desc" style="color:var(--err);">&#9888; ${m.nTanpaStatus.toLocaleString('id-ID')} baris berasal dari upload lama tanpa data status, jadi retur belum bisa dikenali. Upload ulang file Order lewat "Update Daftar Pesanan" supaya akurat.</div>` : ''}
       ${m.nBaris ? `<div class="grid2" style="margin-top:10px;">
         <div style="overflow-x:auto;"><table class="data compact"><thead><tr><th>Toko</th><th class="num">Qty</th><th class="num">Modal</th></tr></thead><tbody>${baris(m.perToko)}</tbody></table></div>
@@ -4387,7 +4421,7 @@ function computeModalBelumCair() {
   const out = { total: 0, qty: 0, nBaris: 0, nOrder: 0, perToko: {}, perProduk: {}, tanpaHarga: { qty: 0, nBaris: 0, sku: {}, rincian: [] }, dikecualikan: { retur: 0, batal: 0 }, nTanpaStatus: 0 };
   const orderIds = new Set();
   Object.entries(STATE.pendingOrderSku).forEach(([orderId, rows]) => {
-    (rows || []).forEach(r => {
+    (rows || []).forEach((r, idxBaris) => {
       if (settledKeys.has(orderId + '|' + r.sku)) return;
       if (adalahBarisKeteranganKolom(orderId, r.sku)) return; // bukan pesanan (lihat revisi-78)
       const qty = r.qty || 1;
@@ -4403,7 +4437,7 @@ function computeModalBelumCair() {
       if (harga == null) {
         out.tanpaHarga.qty += qty; out.tanpaHarga.nBaris++;
         const k = r.sku || '(SKU kosong)'; out.tanpaHarga.sku[k] = (out.tanpaHarga.sku[k] || 0) + qty;
-        out.tanpaHarga.rincian.push({ orderId, toko, sku: r.sku || '', warna: r.warna || '', qty, tanggalPesan: r.tanggalPesan || '', alasan: diagnoseMissingHargaKonveksi(r.sku) });
+        out.tanpaHarga.rincian.push({ orderId, idx: idxBaris, toko, sku: r.sku || '', warna: r.warna || '', qty, tanggalPesan: r.tanggalPesan || '', estimasi: r.estimasiPendapatan || 0, alasan: diagnoseMissingHargaKonveksi(r.sku) });
         return;
       }
       const nilai = harga * qty;
@@ -4448,6 +4482,7 @@ async function uploadOrderListOnly(store, orderFile) {
         statusPesanan: String(o['Status Pesanan'] || ''), retur: !!String(o['Status Pembatalan/ Pengembalian'] || '').trim() });
       statusById[id] = o['Status Pesanan'];
     });
+    terapkanSkuManual(byOrder);
     Object.entries(byOrder).forEach(([id, rows]) => {
       if (STATUS_BATAL.has(statusById[id])) { delete STATE.pendingOrderSku[id]; nDibatalkan++; }
       else { STATE.pendingOrderSku[id] = rows; count++; } // timpa (bukan tambah) -- data terbaru dari upload ini
@@ -4471,6 +4506,7 @@ async function uploadOrderListOnly(store, orderFile) {
       byOrder[id].push({ sku: o['Seller SKU'], qty: Number(o['Quantity'])||0, warna: parseWarna(o['Variation']), storeName: store.nama, tanggalPesan: toIso(o['Created Time']), estimasiPendapatan: parseAngkaID(o['SKU Subtotal After Discount']), statusPesanan: String(o['Order Status'] || '') });
       statusById[id] = o['Order Status'];
     });
+    terapkanSkuManual(byOrder);
     Object.entries(byOrder).forEach(([id, rows]) => {
       if (STATUS_BATAL.has(statusById[id])) { delete STATE.pendingOrderSku[id]; nDibatalkan++; }
       else { STATE.pendingOrderSku[id] = rows; count++; }
@@ -11872,6 +11908,20 @@ function renderDashboard(container) {
   });
   document.getElementById('dashDari').addEventListener('change', (e) => { dashFilter.preset='custom'; dashFilter.dari = e.target.value; renderDashboard(container); });
   document.getElementById('dashSampai').addEventListener('change', (e) => { dashFilter.preset='custom'; dashFilter.sampai = e.target.value; renderDashboard(container); });
+  const detTanpaHarga = document.getElementById('detailTanpaHarga');
+  if (detTanpaHarga) detTanpaHarga.addEventListener('toggle', () => { modalRincianTerbuka = detTanpaHarga.open; });
+  container.querySelectorAll('[data-sku-simpan]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const tr = btn.closest('tr'); const msg = tr.querySelector('[data-sku-msg]');
+      msg.style.color = 'var(--ink-soft)'; msg.textContent = 'Menyimpan...';
+      try {
+        const r = await simpanSkuManualPending(tr.dataset.order, Number(tr.dataset.idx), tr.querySelector('[data-sku-input]').value);
+        if (!r.ok) { msg.style.color = 'var(--err)'; msg.textContent = r.pesan; return; }
+        modalRincianTerbuka = true;
+        renderDashboard(container);
+      } catch (e) { msg.style.color = 'var(--err)'; msg.textContent = 'Gagal simpan: ' + e.message; }
+    });
+  });
   const btnGotoDb = document.getElementById('btnDashGotoDatabase');
   if (btnGotoDb) btnGotoDb.addEventListener('click', () => switchTab('database'));
   container.querySelectorAll('[data-recent-goto-db]').forEach(el => {
